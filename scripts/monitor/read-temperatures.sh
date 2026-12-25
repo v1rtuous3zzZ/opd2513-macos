@@ -1,5 +1,5 @@
 #!/bin/bash
-# Observe only. A numeric GPU value may still be a CPU fallback.
+# V38 raw physical banks and battery reply, published as one IORegistry data value.
 set -eu
 export LC_ALL=C
 exec /usr/bin/perl - "$@" <<'PERL'
@@ -10,7 +10,7 @@ $|=1;
 my $duration = shift // '0';
 die "usage: read-temperatures.sh [seconds 0..300]\n"
     unless !@ARGV && $duration =~ /\A[0-9]{1,3}\z/ && $duration <= 300;
-my ($since, $last);
+my ($since, $last, $prev_ts, $prev_batt);
 my $start = clock_gettime(CLOCK_MONOTONIC);
 $SIG{ALRM} = sub { die "temperature sample timed out\n" };
 while (1) {
@@ -21,29 +21,39 @@ while (1) {
     die "pmset failed\n" if $?;
     alarm 0;
     my $now = clock_gettime(CLOCK_MONOTONIC);
+    # Darwin CLOCK_UPTIME_RAW (8) has the same origin as mach_absolute_time.
+    my $ms = int(1000 * clock_gettime(8));
     die "sampling interrupted\n" if defined $last && $now-$last > 2;
     $last = $now;
-    my %r = $data =~ /^[ \t|]*"([a-zA-Z]+)"\s*=\s*([0-9]+)\s*$/mg;
-    my ($m,$p,$g,$b,$v,$pct,$a) = @r{qw(CpuMTempDeciC CpuPTempDeciC GpuTempDeciC Temperature Voltage CurrentCapacity InstantAmperage)};
-    for ($m,$p) { die "CPU temperature unavailable\n" unless defined && $_>0 && $_<=1500 }
-    die "battery temperature unavailable\n" unless $b && $b<=9000 && $v && defined $pct && defined $a
-        && !($pct==100 && $v==4350 && $a==0 && $b==3000);
-    my $gpu = defined($g) && $g>0 && $g<=1500;
+    my @samples = $data =~ /"OPDThermalSample"\s*=\s*<([0-9a-fA-F]{96})>/g;
+    die "expected one V38 raw thermal sample\n" unless @samples == 1;
+    my ($ts,$bt,$m,$p,$g,$b,$vm,$vp,$vg,$vb) = unpack('Q<Q<l<4V4',pack('H*',$samples[0]));
+    die "stale TSENS sample\n" unless $ts && $ts <= $ms && $ms-$ts <= 1000 &&
+        (!defined $prev_ts || ($ts >= $prev_ts && $ts-$prev_ts <= 1500));
+    die "stale battery sample\n" unless $bt && $bt <= $ts && $ms-$bt <= 2000 &&
+        (!defined $prev_batt || ($bt >= $prev_batt && $bt-$prev_batt <= 2000));
+    ($prev_ts,$prev_batt) = ($ts,$bt);
+    die sprintf("invalid TSENS masks M=%x P=%x GPU=%x\n",$vm,$vp,$vg)
+        unless $vm == 0xfff && $vp == 0xf && $vg == 0x7ff;
+    for ($m,$p,$g) { die "die temperature unavailable\n" unless $_>0 && $_<=1500 }
+    die "battery temperature unavailable\n" unless $vb==1 && $b>0 && $b<=9000;
     my $peak = $m>$p ? $m : $p;
-    $peak=$g if $gpu && $g>$peak;
-    if ($peak>=750) { $since //= $now } else { undef $since }
-    my $held = defined($since) ? $now-$since : 0;
+    $peak=$g if $g>$peak;
+    if ($peak>=750) { $since //= $ts } else { undef $since }
+    my $held = defined($since) ? $ts-$since : 0;
     my ($warning) = $pm =~ /Thermal Warning Level\s*=\s*(\d+)/;
     my ($speed) = $pm =~ /CPU_Speed_Limit\s*=\s*(\d+)/;
     my ($sched) = $pm =~ /CPU_Scheduler_Limit\s*=\s*(\d+)/;
+    my ($gpu_limit) = $pm =~ /GPU_Speed_Limit\s*=\s*(\d+)/;
+    my ($perf) = $pm =~ /Performance Warning Level\s*=\s*(\d+)/;
     die "thermal limits unavailable\n" unless defined $warning && defined $speed && defined $sched;
-    my $stop = $b>=3900 ? 'battery' : $peak>=800 ? 'peak' : $held>=5 ? 'sustained' :
-               $warning || $speed<100 || $sched<100 ? 'system' : '';
+    my $stop = $b>=3900 ? 'battery' : $peak>=800 ? 'peak' : $held>=5000 ? 'sustained' :
+               $warning || $perf || $speed<100 || $sched<100 ||
+               (defined $gpu_limit && $gpu_limit<100) ? 'system' : '';
     my $state = $stop ? "STOP $stop" : $peak>=700 ? 'WARN' : 'OBSERVE';
-    printf "%.2fs M %.1f P %.1f GPU %s batt %.1f C %s\n",$now-$start,$m/10,$p/10,
-        $gpu ? sprintf('%.1f?',$g/10) : '--',$b/100,$state;
+    printf "%.2fs M %.1f P %.1f GPU %.1f batt %.2f C TSENS=%d BATTMGR=%d %s\n",
+        $now-$start,$m/10,$p/10,$g/10,$b/100,$ts,$bt,$state;
     exit 2 if $stop;
-    die "GPU data absent. Observation stopped.\n" if !$gpu && $duration;
     last if $now-$start >= $duration;
     sleep 0.5;
 }

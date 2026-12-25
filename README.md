@@ -6,7 +6,7 @@ This repository contains source changes for the OnePlus Pad 3 Pro (OPD2513, SM88
 
 - Pinned upstream revisions in [pins.json](pins.json) and source deltas for the board, UEFI, power management, drivers and storage.
 - A RAM boot configuration with the stock boot partition writer excluded, a 2400 MHz CPU ceiling and dynamic GPU frequency control.
-- Separate desktop profiles, a temperature observer, and a USB-only Android reboot helper.
+- Separate desktop profiles, a temperature observer, a bounded test supervisor and a USB-only Android reboot helper.
 
 The storage geometry assumes a specific test layout with a dedicated `unixnu` partition. Do not apply those bounds to another device without verifying its partition table. The code here does not partition, flash or unlock a device.
 
@@ -20,7 +20,11 @@ For a local device build, use a fresh workspace, omit the CI-only patch, and pro
 
 ## Monitoring and USB behavior
 
-Use `bash scripts/monitor/read-temperatures.sh` on macOS for a snapshot, or add a duration in seconds. The observer warns at 70 °C and exits on a 75 °C reading sustained for 5 seconds, an 80 °C peak, a 39 °C battery reading or thermal limiting. These are test thresholds. A GPU reading marked with a question mark can come from CPU fallback. The observer cannot verify sensor freshness or supervise other processes.
+The input driver requests a 200 ms boost when it publishes an active contact report. Holding a finger still does not renew the request on every SPI poll. The duration follows the [Erhai governor](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/thermal/Governor.h). The OPD2513 frequency ceiling and thermal controls still apply.
+
+On V38 use `bash scripts/monitor/read-temperatures.sh` for a snapshot or append a duration in seconds. The driver publishes the two CPU banks and GPU bank together with a live battery reading. It retries missing TSENS validity up to two times, inspired by the [Erhai sampler](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/thermal/Sm8750Thermal.cpp). Only hardware-valid samples count. An idle battery worker can request a temperature update between full property sweeps. The reader rejects incomplete banks, simulated data, old kernels and stale samples. It warns at 70 °C and exits on a 75 °C reading sustained for 5 seconds, an 80 °C peak, a 39 °C battery reading or thermal limiting. These are conservative test thresholds.
+
+The observer alone does not control a workload. For a dedicated foreground command, `bash scripts/monitor/guard-test.sh SECONDS /absolute/path/to/test [args]` requires a controller sending one newline per second on standard input. It waits for two fresh, cool readings with advancing battery and die timestamps. It limits the test to 1–30 seconds and stops its own process group on a disconnect, stalled monitor, invalid reading or thermal stop. Keep test children in that group. Do not use it with launch services, existing applications, daemons or detached work. Check sensors and shutdown behavior on the device before running any performance work.
 
 The [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus) profile displays CPU and memory in the menu bar. The CPU temperature in its panel is the P cluster. Read both clusters when evaluating heat.
 
