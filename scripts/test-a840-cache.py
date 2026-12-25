@@ -40,7 +40,9 @@ static int policy(pid_t, const char* op, int flags, const char* path=nullptr) {
     return allowed != path;
 }
 #define dlsym(handle,symbol) policy
+#ifndef __APPLE__
 #define strlcpy(out,in,n) size_t(snprintf(out,n,"%s",in))
+#endif
 #define arc4random() 2345u
 #define YES true
 #define NO false

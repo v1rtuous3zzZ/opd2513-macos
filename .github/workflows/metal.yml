@@ -40,6 +40,9 @@ jobs:
           cp patches/a840-cache.patch patches/nm/
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/juniorWee/y700-gen5-macos/$BALDUR/tools/build-nm-bundle.sh" -o tools/build-nm-bundle.sh
           echo 'fb90f1b62726c5a648e6ec5de4629b271c678d5609d59e07067da34587e57b84  tools/build-nm-bundle.sh' | shasum -a 256 -c -
+          # Use the same strict Git patch parser as the host replay, without BSD patch fuzz.
+          sed -i '' 's|patch -s -d nm -p1 < "\$p"|git -C nm apply --verbose "$p"|' tools/build-nm-bundle.sh
+          grep -Fq 'git -C nm apply --verbose "$p"' tools/build-nm-bundle.sh
           brew install ninja bison flex
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
       - name: Build the Metal bundle and check arm64e linkage and signature
@@ -49,6 +52,8 @@ jobs:
           cd work/nm
           test "$(cat build-tag.txt)" = 6a01fead9ae1
           git -C nm apply --reverse --check "$GITHUB_WORKSPACE/patches/a840-cache.patch"
+          python3 -B "$GITHUB_WORKSPACE/scripts/test-a840-cache.py" nm
+          python3 -B "$GITHUB_WORKSPACE/scripts/monitor/test-air-cache.py"
           cd out
           exe=NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal
           grep -aFq 'nmv2-air-dir v42' "$exe"
