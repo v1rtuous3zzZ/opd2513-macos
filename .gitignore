@@ -3,6 +3,7 @@
 !/.github/
 !/.github/workflows/
 !/.github/workflows/native.yml
+!/.github/workflows/metal.yml
 !/LICENSE
 !/NOTICE.md
 !/README.md

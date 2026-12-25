@@ -1,0 +1,65 @@
+name: A840 shader cache
+on:
+  push:
+    branches: [v42-shader-cache]
+    paths:
+      - '.github/workflows/metal.yml'
+      - 'patches/a840-cache.patch'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      ICELAND: 6919371c360a52ae1aa6c866b32cea29edb5f33f
+      BALDUR: 13738e0afb5dd783fb7d0486d09628dc616ad9c5
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Restore the V41 A840 inputs and Y700 Gen 5 build recipe
+        run: |
+          set -euo pipefail
+          src=ref/mzakamin-hub_iceland-gpu-userland
+          git init -q "$src"
+          git -C "$src" fetch -q --depth=1 https://github.com/mzakamin-hub/iceland-gpu-userland.git "$ICELAND"
+          git -C "$src" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$ICELAND"
+          bash "$src/scripts/select-xcode.sh"
+          python3 -m venv venv
+          mkdir -p tools patches/nm
+          cp patches/a840-cache.patch patches/nm/
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/juniorWee/y700-gen5-macos/$BALDUR/tools/build-nm-bundle.sh" -o tools/build-nm-bundle.sh
+          echo 'fb90f1b62726c5a648e6ec5de4629b271c678d5609d59e07067da34587e57b84  tools/build-nm-bundle.sh' | shasum -a 256 -c -
+          brew install ninja bison flex
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+      - name: Build the Metal bundle and check arm64e linkage and signature
+        run: |
+          set -euo pipefail
+          bash tools/build-nm-bundle.sh "$ICELAND"
+          cd work/nm
+          test "$(cat build-tag.txt)" = 6a01fead9ae1
+          git -C nm apply --reverse --check "$GITHUB_WORKSPACE/patches/a840-cache.patch"
+          cd out
+          exe=NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal
+          grep -aFq 'nmv2-air-dir v42' "$exe"
+          grep -aFq '+iceland-6a01fead9ae1' "$exe"
+          codesign --verify --strict NMAdrenoMetal.bundle
+          shasum -a 256 "$exe" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-a840
+          path: |
+            work/nm/out/NMAdrenoMetal.bundle
+            work/nm/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1

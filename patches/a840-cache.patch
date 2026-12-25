@@ -1,0 +1,59 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 0c2393d..5ec4e2a 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -264,3 +264,7 @@ bool mkdir_p(const std::string &path) {
+             cur.append(path, start, slash - start);
+-            if (::mkdir(cur.c_str(), 0755) == 0) {
++            // Existing ancestors need no mkdir, especially above the app container.
++            struct stat existing{};
++            if (::stat(cur.c_str(), &existing) == 0) {
++                if (!S_ISDIR(existing.st_mode)) return false;
++            } else if (::mkdir(cur.c_str(), 0755) == 0) {
+                 struct stat dst{};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 670eec0..0c5a7dc 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -444,10 +444,4 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defin
+-
++
+-// iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+-// process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+-// denial to the log) whether the exact create about to be tried is allowed, and skip the candidate directory when it
+-// is not. It is asked only for the two operations the probe really does (mkdir of a missing directory, creating the
+-// probe file), never for the directory itself, so a profile that allows only the Metal-named files in a subtree
+-// (the gpu.sb allow-metal-shader-cache rule) is judged on the file it permits. An unsandboxed process (sandbox_check
+-// without a path returns 1 only when sandboxed) and a process without the symbol behave exactly as before.
+-// Built in (1); off: boot word nm-shcache-guard=0 or NATIVE_METAL_DISABLE_SHCACHE_GUARD=1.
++// For a future cache path, ask about the nearest existing directory. The
++// normal mkdir and exclusive file probe still enforce the actual sandbox.
+ static bool nm_v2_shcache_guard_on(void) {
+@@ -465,3 +459,13 @@ static bool nm_v2_shcache_create_denied(const char *path) {
+     const int kNoReport = 0x40000000;           // SANDBOX_CHECK_NO_REPORT
+-    return fn(getpid(), "file-write-create", kFilterPath | kNoReport, path) != 0;
++    char dir[PATH_MAX], canonical[PATH_MAX];
++    if (path[0] != '/' || strlcpy(dir, path, sizeof(dir)) >= sizeof(dir)) return true;
++    struct stat st{};
++    while (stat(dir, &st) != 0) {
++        if (errno != ENOENT) return true;
++        char *slash = strrchr(dir, '/');
++        if (!slash || slash == dir) return true;
++        *slash = '\0';
++    }
++    if (!S_ISDIR(st.st_mode) || !realpath(dir, canonical)) return true;
++    return fn(getpid(), "file-write-create", kFilterPath | kNoReport, canonical) != 0;
+ }
+@@ -505,3 +509,5 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+     if (n <= 0 || (size_t)n >= sizeof(probePath)) return NO;
+-    if (nm_v2_shcache_create_denied(probePath)) return NO;  // S12-010: same, for the probe file
++    // Metal profiles may allow functions<N>.data.tmp but no other file.
++    // Use the actual O_EXCL probe below for this filename-specific rule.
++    if (!(metalFilePrefix && *metalFilePrefix) && nm_v2_shcache_create_denied(utf8)) return NO;
+     const int fd = open(probePath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+@@ -17399,2 +17405,5 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             if (q == 1u) {
++                os_log(nm_v2_os_log(), "nmv2-air-dir v42 write=%d metal=%d shared=%d",
++                       cacheDir != nullptr, cacheDir && strstr(cacheDir, "/com.apple.metal/") != nullptr,
++                       sysCacheDir != nullptr);
+                 // iceland RENDER (0044): the run's proof of the preamble-immediates switch (A840 compiles only).
