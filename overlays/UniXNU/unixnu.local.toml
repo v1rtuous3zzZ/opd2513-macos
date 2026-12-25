@@ -1,0 +1,3 @@
+[build]
+device = "../UniXNU-iceland"
+uefi = "../uefi-iceland"

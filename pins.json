@@ -1,0 +1,57 @@
+{
+  "device": {
+    "name": "OnePlus Pad 3 Pro (CN)",
+    "model": "OPD2513",
+    "board": "OP6547L1",
+    "codename": "iceland",
+    "soc": "SM8850P",
+    "gpu": "Adreno 840 (0x44050a31)",
+    "ram_gb": 16,
+    "storage_gb": 512,
+    "stock_os": "ColorOS 17.0.1.200 (unlocked bootloader)"
+  },
+  "target_os": {
+    "profile": "macos-27.3-26C5035r",
+    "product": "Mac17,11",
+    "chip_id": "6050",
+    "ipsw": "UniversalMac_27.3_26C5035r_Restore.ipsw"
+  },
+  "macos_keystore": {
+    "url": "https://github.com/yzddmr6/onepluspad-2pro-macos.git",
+    "commit": "ef381db43d9de05e67ae0a5147ee756d50af12f0",
+    "source_sha256": "4218b2f85520dc201090b736c7693a4359c43b18ec66673c1c8dfb16c4bbca8d"
+  },
+  "repositories": {
+    "UniXNU": {
+      "url": "https://github.com/UniXNU/UniXNU.git",
+      "commit": "7b1237932be1c66c85b39ddb702e1473deb1cc3b"
+    },
+    "UniXNU-iceland": {
+      "url": "https://github.com/zhangxucheng018/UniXNU-iceland.git",
+      "commit": "ed9dc17c91cfc994d755c8bc76c2de70aed3c20d",
+      "recurse_submodules": true
+    },
+    "UniXNU-sm8850-common": {
+      "url": "https://github.com/Sunshineix/UniXNU-sm8850-common.git",
+      "commit": "01dc053d5bc4a8590b4f66a65761bbb998de8066"
+    },
+    "uefi-iceland": {
+      "url": "https://github.com/Project-Silicium/Mu-Silicium.git",
+      "commit": "08427148f2f344615b0106922aefdfaea6f1269c",
+      "submodules": [
+        "Common/Mu",
+        "Common/Mu_OEM_Sample",
+        "Silicium-ACPI",
+        "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"
+      ]
+    },
+    "UniXNU-sheng": {
+      "url": "https://github.com/UniXNU/UniXNU-sheng.git",
+      "commit": "632d260efe314b07a481d260367b4d4984a2c4b2"
+    },
+    "NativeMetal": {
+      "url": "https://github.com/UniXNU/NativeMetal.git",
+      "commit": "83ab115eccccf2b8f8c9e325257232f54fc6b5ea"
+    }
+  }
+}

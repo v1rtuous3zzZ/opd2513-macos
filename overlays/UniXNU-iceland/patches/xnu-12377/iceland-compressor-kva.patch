@@ -1,0 +1,108 @@
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -714,7 +714,8 @@
+ #define VM_COMPRESSOR_MAX_POOL_SIZE (0)
+ #endif
+
+ static vm_map_size_t compressor_size;
++static SECURITY_READ_ONLY_LATE(uint64_t) compressor_boot_cap = UINT64_MAX;
+ static SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_range;
+ vm_map_t compressor_map;
+ uint64_t compressor_pool_max_size;
+@@ -885,6 +886,7 @@
+ 		compressor_pool_multiplier = 1;
+ 	}
+
+-	if (compressor_pool_size > compressor_pool_max_size) {
++	compressor_pool_max_size = MIN(compressor_pool_max_size, compressor_boot_cap);
++	if (compressor_pool_size > compressor_pool_max_size) {
+ 		compressor_pool_size = compressor_pool_max_size;
+ 	}
+@@ -962,7 +964,40 @@
+ 	compressor_size += c_compressed_record_sbuf_size;
+ #endif /* RECORD_THE_COMPRESSED_DATA */
+ }
+ STARTUP(KMEM, STARTUP_RANK_FIRST, vm_compressor_set_size);
++
++/*
++ * The 4 KiB layout shares one kernel VA hole between the compressor, the
++ * physical aperture and the heaps. Reserve the existing freezer slots and
++ * segment metadata first. Split the balance between in-core buffers and
++ * the pointer/data heaps. A later swap-volume sizing pass must fit too.
++ */
++__startup_func
++vm_map_size_t
++vm_compressor_fit_kva(vm_map_size_t available)
++{
++	if (vm_compression_limit != 0) {
++		return compressor_size;
++	}
++
++#if CONFIG_FREEZE
++	uint64_t incore = c_segments_incore_limit;
++#else
++	uint64_t incore = c_segments_limit;
++#endif
++	uint64_t buffers = incore * c_seg_allocsize;
++	uint64_t fixed = compressor_size - buffers;
++	if (available <= fixed || (available - fixed) / 2 < c_seg_allocsize) {
++		panic("Insufficient kernel VA for compressor buffers");
++	}
++
++	uint64_t segments = (available - fixed) / 2 / c_seg_allocsize;
++	compressor_boot_cap = MIN(incore, segments) * c_seg_allocsize;
++	if (compressor_boot_cap < buffers) {
++		vm_compressor_set_size();
++	}
++	return compressor_size;
++}
+
+ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+ 	return compressor_size;
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -586,6 +586,7 @@
+ extern bool vm_compressor_low_on_space(void);
+ extern bool vm_compressor_compressed_pages_nearing_limit(void);
+ extern bool vm_compressor_out_of_space(void);
++extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t available);
+
+ #if HAS_MTE
+ // number of tagged pages ever sent to the compressor
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3036,10 +3036,25 @@
+ 	/*
+ 	 * Determine size of data and pointer kmem_ranges
+ 	 */
+-	for (uint32_t i = 0; i < kmem_claim_count; i++) {
+-		struct kmem_range_startup_spec sp_i = kmem_claims[i];
+-
+-		total_claims += kmem_claim_to_allocation_size(
+-			sp_i.kc_size, /* known_last */ false);
+-	}
++	struct kmem_range_startup_spec *compressor = NULL;
++	for (uint32_t i = 0; i < kmem_claim_count; i++) {
++		struct kmem_range_startup_spec *sp = &kmem_claims[i];
++		if (strcmp(sp->kc_name, "compressor") == 0) {
++			compressor = sp;
++			continue;
++		}
++		vm_map_size_t bytes = kmem_claim_to_allocation_size(sp->kc_size, false);
++		if (bytes >= free_size - total_claims) {
++			panic("No kernel VA left for claim %s", sp->kc_name);
++		}
++		total_claims += bytes;
++	}
++	if (compressor != NULL) {
++		compressor->kc_size = vm_compressor_fit_kva(free_size - total_claims);
++		vm_map_size_t bytes = kmem_claim_to_allocation_size(compressor->kc_size, false);
++		if (bytes >= free_size - total_claims) {
++			panic("Compressor exceeds available kernel VA");
++		}
++		total_claims += bytes;
++	}
+ 	assert((total_claims & PAGE_MASK) == 0);

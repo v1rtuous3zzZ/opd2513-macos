@@ -1,0 +1,71 @@
+name: OPD2513 native source checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opd2513-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check host tools and desktop profiles
+        run: |
+          python3 -B scripts/monitor/test-temperatures.py
+          python3 -B scripts/host/test_android_relay.py
+          for profile in full developer; do
+            python3 -B scripts/stage-desktop.py "$profile" "$RUNNER_TEMP/$profile"
+            bash -n "$RUNNER_TEMP/$profile/Library/OPD2513/profile.sh"
+          done
+      - name: Prepare the compiler
+        run: |
+          if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
+            echo DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer >> "$GITHUB_ENV"
+          fi
+          brew install llvm lld mtools dtc unifdef
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/llvm-tools"
+          for tool in llvm-objcopy llvm-nm; do
+            ln -s "$(brew --prefix llvm)/bin/$tool" "$RUNNER_TEMP/llvm-tools/$tool"
+          done
+          echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
+      - name: Apply upstream patches in a clean checkout
+        run: |
+          SKIP_UEFI_SUBMODULES=1 bash scripts/restore-workspace.sh "$RUNNER_TEMP/ws"
+          git -C "$RUNNER_TEMP/ws/checkouts/UniXNU-iceland" apply "$GITHUB_WORKSPACE/patches/ci-no-firmware.patch"
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          ./unixnu defconfig iceland_macos_defconfig -D ../UniXNU-iceland
+          ./unixnu fetch
+          ./unixnu tree
+      - name: Compile Wi-Fi sources
+        run: bash scripts/build-wifi.sh "$RUNNER_TEMP"
+      - name: Compile and link native XNU and device drivers without firmware or Apple kernelcache
+        run: |
+          cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
+          export ICELAND_MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export ICELAND_ATH12K_OBJS_DIR="$RUNNER_TEMP/ws/ath12k-wifi-macos27"
+          ./unixnu build kernel --skip-prelink -j 3
+          out=out/iceland/macos-27.3-26C5035r/iceland_macos/kernel
+          test -s "$out/kernel.macho"
+          jq -e '.prelink_skipped and (.kernelcache_kexts_added == false)' "$out/kernel.json"
+          file "$out/kernel.macho"

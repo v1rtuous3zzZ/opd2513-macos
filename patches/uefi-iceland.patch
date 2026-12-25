@@ -1,0 +1,584 @@
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -1,2 +1,6 @@
++#ifndef EMBED_SIZE
++#define EMBED_SIZE 0
++#endif
++
+ _Head:
+   adr   x1, _Payload    /* Set _Entry address */
+@@ -8,5 +12,5 @@
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad FD_SIZE + (_Payload - _Head) + EMBED_SIZE /* Complete shim, FD, and optional embedded payload */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+@@ -19,8 +23,9 @@
+ _Start:
+   mov   x4, x1
++  ldr   x6, =FD_SIZE
++  add   x11, x4, x6     /* Runtime physical base of optional payload appended right after FD */
+   ldr   x5, =FD_BASE
+   cmp   x4, x5
+   beq   _Entry
+-  ldr   x6,  =FD_SIZE
+ 
+ _CopyLoop:
+@@ -32,4 +37,26 @@
+ 
+ _Entry:
++  /* Publish the copied instructions before executing them. */
++  dsb   sy
++  mrs   x9, ctr_el0
++  ubfx  x9, x9, #16, #4
++  mov   x10, #4
++  lsl   x9, x10, x9
++  sub   x10, x9, #1
++  bic   x8, x5, x10
++  ldr   x7, =FD_SIZE
++  add   x7, x5, x7
++
++_CleanLoop:
++  dc    cvac, x8
++  add   x8, x8, x9
++  cmp   x8, x7
++  b.lo  _CleanLoop
++  dsb   sy
++  ic    iallu
++  dsb   sy
++  isb
++  mov   x1, x11
++  ldr   x2, =EMBED_SIZE
+   br    x5
+ 
+@@ -38,4 +65,5 @@
+ 
+ .text
++.ltorg
+ .align 4
+ 
+--- a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ModuleEntryPoint.S
++++ b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/ModuleEntryPoint.S
+@@ -1,63 +1,71 @@
+-//
+-// Copyright (c) 2011 - 2025, Arm Limited. All rights reserved.
+-// SPDX-License-Identifier: BSD-2-Clause-Patent
+-//
+-
+-#include <AsmMacroLib.h>
+-
+-#include <Library/ArmLib.h>
+-
+-//
+-// SCTRL_EL1 Bits
+-//
+-.set CTRL_SPAN_BIT, BIT23
+-
+-ASM_FUNC (_ModuleEntryPoint)
+-  // Do Platform Specific Initialization
+-  bl    ASM_PFX (PlatformAssemblyInitialize)
+-
+-  // Disable SPAN
+-  EL1_OR_EL2 (x0)
+-1:mrs   x0, sctlr_el1
+-  orr   x0, x0, #CTRL_SPAN_BIT
+-  msr   sctlr_el1, x0
+-2:nop
+-
+-  // Enable Floating Point
+-  bl    ASM_PFX (ArmEnableVFP)
+-
+-  // Setup Exception Vector
+-  EL1_OR_EL2 (x0)
+-1:bl    ASM_PFX (SetupExceptionLevel1)
+-  b     ASM_PFX (MainEntryPoint)
+-2:bl    ASM_PFX (SetupExceptionLevel2)
+-  b     ASM_PFX (MainEntryPoint)
+-
+-ASM_PFX (MainEntryPoint):
+-  // Get Stack Details
+-  MOV64 (x0, FixedPcdGet64 (PcdCPUCoresStackBase))
+-  MOV32 (x1, FixedPcdGet32 (PcdCPUCorePrimaryStackSize))
+-
+-  // Set Stack End Address
+-  add   x2, x0, x1
+-
+-  // Set Stack Pointer
+-  mov   sp, x2
+-
+-  // Clear Stack
+-  mov   x3, xzr
+-0:stp   x3, x3, [x0], #16
+-  cmp   x0, x2
+-  b.lt  0b
+-
+-  // Set Jump Location
+-  ldr   x0, =ASM_PFX (SecEntry)
+-
+-  // Clear Frame Pointer
+-  mov   x29, xzr
+-
+-  // Jump to C Code
+-  blr   x0
+-
+-  // Do Infinite Spin
+-  b     .
++//
++// Copyright (c) 2011 - 2025, Arm Limited. All rights reserved.
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++
++#include <AsmMacroLib.h>
++
++#include <Library/ArmLib.h>
++
++//
++// SCTRL_EL1 Bits
++//
++.set CTRL_SPAN_BIT, BIT23
++
++ASM_FUNC (_ModuleEntryPoint)
++  // Preserve incoming ABL FDT (x0) and optional BootShim embedded payload (x1=base, x2=size)
++  mov   x19, x0
++  mov   x20, x1
++  mov   x21, x2
++
++  // Do Platform Specific Initialization
++  bl    ASM_PFX (PlatformAssemblyInitialize)
++
++  // Disable SPAN
++  EL1_OR_EL2 (x0)
++1:mrs   x0, sctlr_el1
++  orr   x0, x0, #CTRL_SPAN_BIT
++  msr   sctlr_el1, x0
++2:nop
++
++  // Enable Floating Point
++  bl    ASM_PFX (ArmEnableVFP)
++
++  // Setup Exception Vector
++  EL1_OR_EL2 (x0)
++1:bl    ASM_PFX (SetupExceptionLevel1)
++  b     ASM_PFX (MainEntryPoint)
++2:bl    ASM_PFX (SetupExceptionLevel2)
++  b     ASM_PFX (MainEntryPoint)
++
++ASM_PFX (MainEntryPoint):
++  // Get Stack Details
++  MOV64 (x0, FixedPcdGet64 (PcdCPUCoresStackBase))
++  MOV32 (x1, FixedPcdGet32 (PcdCPUCorePrimaryStackSize))
++
++  // Set Stack End Address
++  add   x2, x0, x1
++
++  // Set Stack Pointer
++  mov   sp, x2
++
++  // Clear Stack
++  mov   x3, xzr
++0:stp   x3, x3, [x0], #16
++  cmp   x0, x2
++  b.lt  0b
++
++  // Set Jump Location and pass (EntryArg=x0, EmbedBase=x1, EmbedSize=x2)
++  ldr   x3, =ASM_PFX (SecEntry)
++  mov   x0, x19
++  mov   x1, x20
++  mov   x2, x21
++
++  // Clear Frame Pointer
++  mov   x29, xzr
++
++  // Jump to C Code
++  blr   x3
++
++  // Do Infinite Spin
++  b     .
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -1,174 +1,210 @@
+-/**
+-  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#include <Library/PcdLib.h>
+-#include <Library/DebugLib.h>
+-#include <Library/PrePiLib.h>
+-#include <Library/DebugAgentLib.h>
+-#include <Library/BaseMemoryLib.h>
+-#include <Library/SerialPortLib.h>
+-#include <Library/PlatformSecLib.h>
+-#include <Library/PrePiHobListPointerLib.h>
+-#include <Library/CacheMaintenanceLib.h>
+-#include <Library/MemoryMapHelperLib.h>
+-#include <Library/TimerLib.h>
+-#include <Library/HobLib.h>
+-
+-#include "Sec.h"
+-
+-#ifndef MDEPKG_NDEBUG
+-STATIC
+-VOID
+-ClearFrameBuffer (VOID)
+-{
+-  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
+-
+-  // Locate "Display Reserved" Memory Region
+-  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
+-  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
+-
+-  // Clear Memory Region
+-  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
+-    ZeroMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length);
+-  }
+-}
+-
+-STATIC
+-VOID
+-PrintFirmwareVersion (VOID)
+-{
+-  // Clear Frame Buffer
+-  ClearFrameBuffer ();
+-
+-  // Print UEFI Version Message
+-  DEBUG ((EFI_D_WARN, "\n"));
+-  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
+-  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
+-  DEBUG ((EFI_D_WARN, "\n"));
+-}
+-#endif
+-
+-STATIC
+-EFI_STATUS
+-InitializeMemory (VOID)
+-{
+-  EFI_STATUS                    Status;
+-  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
+-  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
+-
+-  // Locate "DXE Heap" Memory Region
+-  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
+-  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
+-
+-  // Save UEFI Memory Details
+-  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
+-  UINTN UefiMemorySize = UefiMemoryRegion.Length;
+-
+-  // Verify UEFI Memory Base
+-  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
+-    return EFI_NOT_FOUND;
+-  }
+-
+-  // Initialize HOB List
+-  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
+-  PrePeiSetHobList (HobList);
+-
+-  // Initialize MMU & Memory HOBs
+-  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
+-
+-  // Build Stack HOB
+-  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-
+-  return EFI_SUCCESS;
+-}
+-
+-STATIC
+-VOID
+-SecMain (VOID)
+-{
+-  EFI_STATUS Status;
+-
+-  // Do Platform Specific Initialization
+-  PlatformInitialize ();
+-
+-#ifndef MDEPKG_NDEBUG
+-  // Initialize Serial Port
+-  Status = SerialPortInitialize ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Print Firmware Version
+-  PrintFirmwareVersion ();
+-
+-  // Initialize Debug Agent
+-  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
+-  SaveAndSetDebugTimerInterrupt (TRUE);
+-#endif
+-
+-  // Initialize Memory
+-  Status = InitializeMemory ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Build CPU HOB
+-  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+-
+-  // Set the Boot Mode
+-  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
+-
+-  // Initialize Platform HOBs
+-  Status = PlatformPeim ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Run Library Cconstructors
+-  ProcessLibraryConstructorList ();
+-
+-  // Decompress all FVs
+-  Status = DecompressFirstFv ();
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
+-    return;
+-  }
+-
+-  // Load DXE Core
+-  Status = LoadDxeCoreFromFv (NULL, 0);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
+-  }
+-}
+-
+-VOID
+-SecEntry (VOID)
+-{
+-  // Disable Data Cache
+-  ArmDisableDataCache ();
+-
+-  // Invalidate Instruction Cache
+-  ArmInvalidateInstructionCache ();
+-
+-  // Enable Instruction Cache
+-  ArmEnableInstructionCache ();
+-
+-  // Invalidate Stack & UEFI FD D-Cache
+-  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+-
+-  // Verify Exception Vector Table
+-  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
+-
+-  // Enable new Exception Vector Table
+-  ArmWriteVBar ((UINTN)SecVectorTable);
+-
+-  // Enter Main SEC Function
+-  SecMain ();
+-}
++/**
++  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/PcdLib.h>
++#include <Library/DebugLib.h>
++#include <Library/PrePiLib.h>
++#include <Library/DebugAgentLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/SerialPortLib.h>
++#include <Library/PlatformSecLib.h>
++#include <Library/PrePiHobListPointerLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/TimerLib.h>
++#include <Library/HobLib.h>
++
++#include "Sec.h"
++
++#ifndef MDEPKG_NDEBUG
++STATIC
++VOID
++ClearFrameBuffer (VOID)
++{
++  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
++
++  // Locate "Display Reserved" Memory Region
++  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
++  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++
++  // Clear Memory Region
++  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
++    ZeroMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length);
++  }
++}
++
++STATIC
++VOID
++PrintFirmwareVersion (VOID)
++{
++  // Clear Frame Buffer
++  ClearFrameBuffer ();
++
++  // Print UEFI Version Message
++  DEBUG ((EFI_D_WARN, "\n"));
++  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
++  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
++  DEBUG ((EFI_D_WARN, "\n"));
++}
++#endif
++
++STATIC
++EFI_STATUS
++InitializeMemory (VOID)
++{
++  EFI_STATUS                    Status;
++  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
++  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
++
++  // Locate "DXE Heap" Memory Region
++  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
++  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++
++  // Save UEFI Memory Details
++  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
++  UINTN UefiMemorySize = UefiMemoryRegion.Length;
++
++  // Verify UEFI Memory Base
++  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
++    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
++    return EFI_NOT_FOUND;
++  }
++
++  // Initialize HOB List
++  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
++  PrePeiSetHobList (HobList);
++
++  // Initialize MMU & Memory HOBs
++  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  // Build Stack HOB
++  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++
++  return EFI_SUCCESS;
++}
++
++STATIC CONST EFI_GUID mEntryArgHobGuid = {
++  0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 }
++};
++
++STATIC CONST EFI_GUID mEmbedPayloadHobGuid = {
++  0x9A812513, 0x4F50, 0x4433, { 0x45, 0x4D, 0x42, 0x45, 0x44, 0x50, 0x41, 0x59 }
++};
++
++typedef struct {
++  UINT64 Base;
++  UINT64 Size;
++} EMBED_PAYLOAD_HOB;
++
++STATIC
++VOID
++SecMain (
++  IN UINT64 EntryArg,
++  IN UINT64 EmbedBase,
++  IN UINT64 EmbedSize
++  )
++{
++  EFI_STATUS Status;
++
++  // Do Platform Specific Initialization
++  PlatformInitialize ();
++
++#ifndef MDEPKG_NDEBUG
++  // Initialize Serial Port
++  Status = SerialPortInitialize ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // Print Firmware Version
++  PrintFirmwareVersion ();
++
++  // Initialize Debug Agent
++  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
++  SaveAndSetDebugTimerInterrupt (TRUE);
++#endif
++
++  // Initialize Memory
++  Status = InitializeMemory ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // Build CPU HOB
++  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
++
++  // Set the Boot Mode
++  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
++
++  // Initialize Platform HOBs
++  Status = PlatformPeim ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // Publish first-stage bootloader FDT handoff (x0) for UniXNURamDiskDxe and DarwinBoot
++  if (EntryArg != 0) {
++    BuildGuidDataHob (&mEntryArgHobGuid, &EntryArg, sizeof (EntryArg));
++    DEBUG ((EFI_D_WARN, "SEC: Published EntryArg FDT HOB = 0x%lx\n", EntryArg));
++  }
++
++  // Publish BootShim embedded payload HOB (x1=base, x2=size) for GKI v4 devices where ABL ignores boot.img ramdisk
++  if ((EmbedBase != 0) && (EmbedSize >= 512)) {
++    EMBED_PAYLOAD_HOB EmbedHob;
++    EmbedHob.Base = EmbedBase;
++    EmbedHob.Size = EmbedSize;
++    BuildGuidDataHob (&mEmbedPayloadHobGuid, &EmbedHob, sizeof (EmbedHob));
++    DEBUG ((EFI_D_WARN, "SEC: Published EmbedPayload HOB = 0x%lx size 0x%lx\n", EmbedBase, EmbedSize));
++  }
++
++  // Run Library Cconstructors
++  ProcessLibraryConstructorList ();
++
++  // Decompress all FVs
++  Status = DecompressFirstFv ();
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
++    return;
++  }
++
++  // Load DXE Core
++  Status = LoadDxeCoreFromFv (NULL, 0);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
++  }
++}
++
++VOID
++SecEntry (
++  IN UINT64 EntryArg,
++  IN UINT64 EmbedBase,
++  IN UINT64 EmbedSize
++  )
++{
++  // Disable Data Cache
++  ArmDisableDataCache ();
++
++  // Invalidate Instruction Cache
++  ArmInvalidateInstructionCache ();
++
++  // Enable Instruction Cache
++  ArmEnableInstructionCache ();
++
++  // Write-back and invalidate Stack & UEFI FD D-Cache (preserves any spilled EntryArg)
++  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
++
++  // Verify Exception Vector Table
++  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
++
++  // Enable new Exception Vector Table
++  ArmWriteVBar ((UINTN)SecVectorTable);
++
++  // Enter Main SEC Function
++  SecMain (EntryArg, EmbedBase, EmbedSize);
++}

@@ -1,0 +1,212 @@
+--- a/package/power/build_power.py
++++ b/package/power/build_power.py
+@@ -8,7 +8,6 @@
+    - IcelandBacklight.cpp     (Dual KTZ8869 QUP3 SE1/SE2 I2C -> AppleARMBacklight)
+ """
+ from pathlib import Path
+-import json
+ 
+ 
+ def build_power_objects(
+@@ -40,7 +39,6 @@
+     bl_late = power_out / 'IcelandBacklight.late.o'
+     svooc_o = power_out / 'IcelandSuperVooc.o'
+     sleep_o = power_out / 'IcelandSleep.o'
+-    bootb_o = power_out / 'IcelandBootBSwitch.o'
+     syscfg_o = power_out / 'IcelandSysCfg.o'
+     syscfg_late = power_out / 'IcelandSysCfg.late.o'
+     thermal_o = power_out / 'IcelandThermalLevel.o'
+@@ -61,32 +59,6 @@
+     compile_cpp(power_dir / 'IcelandThermalLevel.cpp', thermal_o, inc_flags)
+     make_late(objcopy, thermal_o, thermal_late, 'IcelandThermalLevel.cpp')
+ 
+-    # IcelandBootBSwitch.c uses BSD devfs/cdevsw APIs -> compile with XNU's bsd/kern_exec.o.json recipe.
+-    bsd_recipe = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
+-    require(bsd_recipe.is_file(), f'Missing {bsd_recipe}')
+-    bsd_rec = json.loads(bsd_recipe.read_text().strip().rstrip(','))
+-    bootb_src = power_dir / 'IcelandBootBSwitch.c'
+-    cmd, argv, i = [], bsd_rec['arguments'], 0
+-    while i < len(argv):
+-        val = argv[i]
+-        if val == bsd_rec['file']:
+-            cmd.append(str(bootb_src))
+-        elif val == '-o':
+-            cmd += ['-o', str(bootb_o)]
+-            i += 1
+-        elif val in ('-MF', '-MT', '-MQ', '-MJ'):
+-            i += 1
+-        elif val in ('-MD', '-MMD', '-MP'):
+-            pass
+-        elif val == '-Xclang' and argv[i + 1].startswith('-W'):
+-            i += 1
+-        elif not val.startswith('-W'):
+-            cmd.append(val)
+-        i += 1
+-    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
+-            '-Wno-missing-designated-field-initializers', *inc_flags]
+-    run(cmd, cwd=bsd_rec['directory'])
+-
+-    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, bootb_o, syscfg_late, thermal_late]
+-    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+BootBSwitch+SysCfg+ThermalLPM): {len(objs)} objects')
++    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, syscfg_late, thermal_late]
++    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+SysCfg+ThermalLPM): {len(objs)} objects')
+     return objs
+--- a/package/power/IcelandPlatformPower.cpp
++++ b/package/power/IcelandPlatformPower.cpp
+@@ -15,7 +15,6 @@
+ void iceland_ufs_io_unlock(void) __attribute__((weak_import));
+ int native_ufs_store_sync(void) __attribute__((weak_import));
+ void iceland_wifi_pcie_quiesce(void) __attribute__((weak_import));
+-void iceland_camera_quiesce(void) __attribute__((weak_import));
+ void iceland_backlight_sleep(bool dark) __attribute__((weak_import));
+ int reboot_kernel(int howto, char *message) __attribute__((weak_import));
+ 
+@@ -31,7 +30,6 @@
+ void iceland_supervooc_probe(void);
+ void iceland_supervooc_quiesce(void) __attribute__((weak_import));
+ void iceland_sleep_probe(void);
+-void iceland_bootb_probe(void);
+ void iceland_syscfg_probe(void);
+ void iceland_thermal_level_probe(void);
+ void iceland_power_probe(void);
+@@ -76,7 +74,6 @@
+     switch (type) {
+     case kPEHaltCPU:
+     case kPEUPSDelayHaltCPU:
+-        if (iceland_camera_quiesce) iceland_camera_quiesce();
+         if (iceland_backlight_sleep) iceland_backlight_sleep(true);
+         if (iceland_supervooc_quiesce) iceland_supervooc_quiesce();
+         if (iceland_wifi_pcie_quiesce) iceland_wifi_pcie_quiesce();
+@@ -87,7 +84,6 @@
+     case kPERestartCPU:
+     case kPEPanicRestartCPU:
+     case kPEPanicRestartCPUNoCallouts:
+-        if (iceland_camera_quiesce) iceland_camera_quiesce();
+         if (iceland_supervooc_quiesce) iceland_supervooc_quiesce();
+         if (iceland_wifi_pcie_quiesce) iceland_wifi_pcie_quiesce();
+         flushStorageBeforePowerTransition("xnu-restart");
+@@ -237,7 +233,6 @@
+     iceland_backlight_probe();
+     iceland_supervooc_probe();
+     iceland_sleep_probe();
+-    iceland_bootb_probe();
+     iceland_syscfg_probe();
+     iceland_thermal_level_probe();
+ }
+--- a/package/IcelandLegacyDisplayProbe.cpp
++++ b/package/IcelandLegacyDisplayProbe.cpp
+@@ -563,8 +563,6 @@
+ extern void iceland_wifi_probe(void);
+ extern void iceland_bluetooth_probe(void);
+ extern void iceland_power_probe(void);
+-extern void iceland_video_probe(void);
+-extern void iceland_camera_init(void);
+ 
+ extern volatile uint32_t native_legacy_swapstat[16];
+ extern volatile uint32_t native_legacy_formats[10];
+@@ -805,10 +803,6 @@
+     iceland_bluetooth_probe();
+     // 10. Native SM8850P Power Subsystem (PSCI PE_halt_restart, SCMI cpufreq, SOCCP IOPMPowerSource battery, SPMI buttons).
+     iceland_power_probe();
+-    // 11. Native SM8850P Iris VPU 4.0 Hardware Video Decode + AppleVideoToolboxParavirtualizationDriver (icevideo=1).
+-    iceland_video_probe();
+-    // 12. Native SM8850P Camera Subsystem (SC820CS/SC1320CS + CAMSS + IcelandCamera IOKit service, default icecam=5).
+-    iceland_camera_init();
+ 
+     IOService *display = pendingLegacyDisplay;
+     if (!display) { native_legacy_display_checkpoint(); return; }
+--- a/package/power/IcelandBatteryProbe.cpp
++++ b/package/power/IcelandBatteryProbe.cpp
+@@ -54,7 +54,6 @@
+ void iceland_battmgr_prepare_sleep_fastcharge(void);
+ void iceland_cpu_telemetry(uint32_t out[8]) __attribute__((weak_import));
+ void iceland_gpu_telemetry(uint32_t out[6]) __attribute__((weak_import));
+-void iceland_video_telemetry(uint32_t out[8]) __attribute__((weak_import));
+ 
+ struct IcelandSuperVoocTelemetry {
+     uint8_t  probed;
+@@ -1229,18 +1228,6 @@
+             putI32("GpuTempDeciC", (int32_t)gt[3]);
+             putU32("GpuPerfLevel", gt[4]);
+             putU32("GpuBwLevel",   gt[5]);
+-        }
+-        if (&iceland_video_telemetry) {
+-            uint32_t vt[8] = {};
+-            iceland_video_telemetry(vt);
+-            putU32("VpuReady",      vt[0]);
+-            putU32("VpuActive",     vt[1]);
+-            putU32("VpuMHz",        vt[2]);
+-            putU32("VpuSessions",   vt[3]);
+-            putU32("VpuFrames",     vt[4]);
+-            putU32("VpuSuspends",   vt[5]);
+-            putU32("VpuResolution", vt[6]);
+-            putU32("VpuErrors",     vt[7]);
+         }
+     }
+ };
+--- a/package/touch/IcelandTouchProbe.cpp
++++ b/package/touch/IcelandTouchProbe.cpp
+@@ -474,8 +474,7 @@
+                     }
+                 }
+                 if (shouldPub) {
+-                    uint32_t hx = 0, hy = 0;
+-                    publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);
++                    publishFingers(fingers, cnt, rotMode, flipMask, nullptr, nullptr);
+                     lastPubUs = nowUs;
+                     lastPubCnt = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+                     for (unsigned i = 0u; i < lastPubCnt; ++i) {
+@@ -487,14 +486,12 @@
+                         const int hidRc = (&native_hid_input_results) ? native_hid_input_results[6] : -999;
+                         if (wakeEvents < 6u && cnt > 0u) {
+                             ++wakeEvents;
+-                            iceland_power_log("iceland-touch: wake-event #%u fingers=%u raw=(%u,%u) hid=(%u,%u) rep=%u hid_rc=%d\n",
++                            iceland_power_log("iceland-touch: wake-event #%u fingers=%u rep=%u hid_rc=%d\n",
+                                               wakeEvents, cnt,
+-                                              fingers[0].x, fingers[0].y, hx, hy,
+                                               native_touch_hid_reports, hidRc);
+                         } else if (totalEvents < 12u || cnt != prevCount) {
+-                            iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
+-                                              ++totalEvents, cnt,
+-                                              cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
++                            iceland_power_log("iceland-touch: event #%u fingers=%u\n",
++                                              ++totalEvents, cnt);
+                         }
+                     }
+                 }
+--- a/package/acm/MinimalAppleACM.cpp
++++ b/package/acm/MinimalAppleACM.cpp
+@@ -196,20 +196,10 @@
+     }
+ 
+     if (shouldLog) {
+-        const uint8_t *b = static_cast<const uint8_t *>(inBuf);
+-        char hex[73];
+-        size_t n = inSize < 24 ? inSize : 24;
+-        static const char kHex[] = "0123456789abcdef";
+-        for (size_t i = 0; i < n; ++i) {
+-            hex[i * 3 + 0] = kHex[b[i] >> 4];
+-            hex[i * 3 + 1] = kHex[b[i] & 0xf];
+-            hex[i * 3 + 2] = (i + 1 < n) ? ' ' : '\0';
+-        }
+-        if (n == 0) hex[0] = '\0';
+-        IOLog("MinimalACM: AUDIT cmd=0x%02x ver=0x%08x in=%u out=%u flg=%u rc=%d hits=%u hex=[%s]\n",
++        IOLog("MinimalACM: AUDIT cmd=0x%02x ver=0x%08x in=%u out=%u flg=%u rc=%d hits=%u\n",
+               (unsigned)hdr.command, (unsigned)hdr.version,
+               (unsigned)inSize, (unsigned)reqOutSize, (unsigned)ioFlags,
+-              (int)acmRc, (unsigned)hitCount, hex);
++              (int)acmRc, (unsigned)hitCount);
+     }
+ 
+     if (acmRc == kMinimalACMStatusSuccess) {
+--- a/package/acm/MinimalAppleACMRegistry.c
++++ b/package/acm/MinimalAppleACMRegistry.c
+@@ -322,7 +322,7 @@
+     reg->totalPerformCommands++;
+     const uint32_t hits = record_audit(reg, hdr.command, hdr.version,
+                                        (uint32_t)inSize, (uint32_t)outCap,
+-                                       ioFlags, (const uint8_t *)inBuf,
++                                       ioFlags, NULL,
+                                        isNewEntry);
+     if (hitCount) *hitCount = hits;
+     if (shouldLog) {

@@ -1,0 +1,47 @@
+OPD2513: use Normal non-cacheable stores for the firmware framebuffer.
+See breezeczz/UniXNU-caihong opd2404-scanout-memory.patch and
+limingerf/UniXNU-tb710fu 0002-tb710fu-scanout-writecombine.patch.
+The base, stride and height are checked by IcelandDpuDirect.cpp.
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1982,6 +1982,17 @@
+ }
+ #endif /* XNU_MONITOR */
+
++/* OPD2513 only. This is the checked 3392 x 2400 BGRA firmware scanout,
++ * not the entire reserved splash area. Both console and IOKit mappings
++ * must agree. Keep the device attributes of all adjacent MMIO pages. */
++static inline bool
++iceland_panel_page(pmap_paddr_t pa)
++{
++	return pa >= 0xfc800000ULL && pa < 0xfc800000ULL + 13568ULL * 2400;
++}
++
++#define ICELAND_PANEL_ATTR (ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_SH(SH_OUTER_MEMORY))
++
+ vm_map_address_t
+ pmap_map_bd_with_options(
+ 	vm_map_address_t virt,
+@@ -2076,6 +2087,10 @@
+ #else /* !XNU_MONITOR */
+ 		pte = tmplate;
+ #endif
++
++		if (iceland_panel_page(paddr)) {
++			pte = (pte & ~(ARM_PTE_ATTRINDXMASK | ARM_PTE_SHMASK)) | ICELAND_PANEL_ATTR;
++		}
+
+ 		assert(!ARM_PTE_IS_COMPRESSED(*ptep, ptep));
+ 		write_pte_strong(ptep, pte);
+@@ -6041,6 +6056,10 @@
+ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
++
++	if (iceland_panel_page(pa)) {
++		return ICELAND_PANEL_ATTR | ARM_PTE_NX | ARM_PTE_PNX;
++	}
+
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:

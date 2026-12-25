@@ -1,0 +1,340 @@
+--- a/package/power/IcelandCpuFreqProbe.cpp
++++ b/package/power/IcelandCpuFreqProbe.cpp
+@@ -359,15 +359,12 @@
+         };
+         uint32_t thermalCap[2] = { domTarget[0], domTarget[1] };
+         uint32_t idleLvl[2] = { 1u, 1u }; // Deep idle OPP (~384-550 MHz) for minimal idle leakage
+-        uint32_t floorLvl[2] = {
+-            domTarget[0] > 19u ? 19u : 8u,
+-            domTarget[1] > 17u ? 17u : 8u,
+-        };
+-        const uint32_t severeFloorLvl[2] = {
+-            domTarget[0] > 15u ? 15u : 6u,
+-            domTarget[1] > 13u ? 13u : 5u,
+-        };
+-        const uint32_t inputFloor[2]    = { pctLvl(0, 78u), pctLvl(1, 65u) };
++        // Derive ordered thermal limits from each cluster's configured OPP range.
++        const uint32_t floorLvl[2]       = { pctLvl(0, 70u), pctLvl(1, 65u) };
++        const uint32_t severeFloorLvl[2] = { pctLvl(0, 56u), pctLvl(1, 50u) };
++        const uint32_t emergencyLvl[2]   = { pctLvl(0, 44u), pctLvl(1, 38u) };
++        // Touch wakes both clusters for the short input pulse, within the configured cap.
++        const uint32_t inputFloor[2]     = { domTarget[0], domTarget[1] };
+         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
+         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
+         const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
+@@ -533,7 +530,7 @@
+                     const uint32_t severeFloor = severeFloorLvl[d];
+                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
+                     if (temp[d] >= kEmergDeci || battT >= 445) { // >= 92.0 C die or >= 44.5 C battery: instant emergency clamp
+-                        const uint32_t emergMin = (d == 0u) ? 12u : 10u;
++                        const uint32_t emergMin = emergencyLvl[d];
+                         hotHoldUntilNs[d] = tNs + 10000000000ULL;
+                         if (cap > emergMin) {
+                             cap = emergMin;
+@@ -634,10 +631,9 @@
+                     want = effCap;
+                 }
+
+-                if (want > effCap) want = effCap;
+                 if (gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 850) {
+                     const uint32_t gpuFirstCap = (d == 0u) ? 20u : 19u;
+-                    if (want > gpuFirstCap) want = gpuFirstCap;
++                    if (effCap > gpuFirstCap) effCap = gpuFirstCap;
+                 }
+                 if (want < domCur[d]) {
+                     const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
+@@ -654,6 +650,11 @@
+                     downHold[d] = 0u;
+                 }
+
++                // Smoothing may delay normal downshifts, never a thermal or power limit.
++                if (want > effCap) {
++                    want = effCap;
++                    downHold[d] = 0u;
++                }
+                 if (want != domCur[d]) {
+                     if (fcSetLevel(d, want)) domCur[d] = want;
+                 }
+--- a/package/wifi/IcelandWifiRuntime.cpp
++++ b/package/wifi/IcelandWifiRuntime.cpp
+@@ -462,8 +462,6 @@
+     uint64_t ctlUpMs = 0ULL;
+     uint64_t nextStatusMs = pNow() + 5000ULL;
+     uint64_t nextLinkLogMs = 0ULL;
+-    uint64_t rxWdMovedMs = 0ULL, rxWdPassMs = 0ULL, rxWdKickMs = 0ULL;
+-    uint32_t rxWdFrames = 0u, rxWdScans = 0u;
+     uint64_t sliceStarted = pNowNs();
+
+     for (;;) {
+@@ -537,24 +535,8 @@
+                 nw_wifi_link_state(link, sizeof(link));
+                 if (link[0]) iceland_power_log("iceland-wifi: link %s\n", link);
+             }
+-            // RX stall watchdog: if associated with zero RX frames for 15s (excluding sleep gaps / active scans),
+-            // cleanly disconnect so airportd/wpa_supplicant re-associates without PCIe/firmware reset.
+-            if (st.state != NW_STA_UP || (rxWdPassMs && (now - rxWdPassMs) > 10000ULL) || nw_wifi_stats.scans != rxWdScans) {
+-                rxWdFrames = nw_wifi_stats.frames;
+-                rxWdScans = nw_wifi_stats.scans;
+-                rxWdMovedMs = now;
+-            } else if (nw_wifi_stats.frames != rxWdFrames) {
+-                rxWdFrames = nw_wifi_stats.frames;
+-                rxWdMovedMs = now;
+-            } else if (rxWdMovedMs && (now - rxWdMovedMs) >= 15000ULL && (now - rxWdKickMs) >= 30000ULL) {
+-                rxWdMovedMs = now;
+-                rxWdKickMs = now;
+-                iceland_power_log("iceland-wifi: rx stall 15s (rx=%u msi=%u) -> disconnect\n",
+-                                  nw_wifi_stats.frames, static_cast<unsigned>(gMsiCount));
+-                nw_wifi_disconnect();
+-                sheng_wifi_wake();
+-            }
+-            rxWdPassMs = now;
++            // Mainline counts host data, not beacons. A quiet link stays associated
++            // until the station reports link_lost to IcelandWifiNet.
+         }
+
+         if (!busy) {
+--- a/package/audio/IcelandAudioProbe.cpp
++++ b/package/audio/IcelandAudioProbe.cpp
+@@ -79,14 +79,6 @@
+
+ constexpr uint32_t kSclCounters = (5u << 20) | (11u << 10) | 22u;
+ constexpr uint32_t kClkCfg      = (2u << 4) | 1u;
+-
+-// 64-sample 750 Hz sine table (48 kHz / 64 = 750 Hz) for gentle boot verification tone
+-[[maybe_unused]] constexpr int16_t kSine[64] = {
+-        0,  3212,  6393,  9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
+-    32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329, 23170, 20787, 18204, 15446, 12539,  9512,  6393,  3212,
+-        0, -3212, -6393, -9512,-12539,-15446,-18204,-20787,-23170,-25329,-27245,-28898,-30273,-31356,-32137,-32609,
+-   -32767,-32609,-32137,-31356,-30273,-28898,-27245,-25329,-23170,-20787,-18204,-15446,-12539, -9512, -6393, -3212,
+-};
+
+ struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
+ bool mapRegion(uint64_t phys, uint64_t len, Region &r, IOOptionBits cache = kIOMapInhibitCache) {
+@@ -1220,7 +1212,7 @@
+                 native_audio_stats[0] = 56;
+                 if (smmuOk) {
+                     a->graphReady = true;
+-                    // Log factory POR registers of amp 0 before powering up, then run 450 ms gentle 750 Hz chime!
++                    // Log factory POR registers of amp 0 before powering up, then prime the speaker graph with silence.
+                     if (native_audio_stats[6]) {
+                         uint16_t p00=0, p01=0, p02=0, p04=0, p20=0, p21=0, p22=0;
+                         (void)tfaRegRead16(a, iceland_tfa_amps[0].bus, iceland_tfa_amps[0].addr, 0x00u, &p00);
+@@ -1233,13 +1225,7 @@
+                         iceland_power_log("iceland-audio: TFA0 POR r00=%04x r01=%04x r02=%04x r04=%04x r20=%04x r21=%04x r22=%04x\n",
+                                           p00, p01, p02, p04, p20, p21, p22);
+                     }
+-                    if (a->outSamples) {
+-                        for (uint32_t i = 0; i < kRingFrames; ++i) {
+-                            const int16_t s = (int16_t)(kSine[i & 63u] / 4);
+-                            a->outSamples[i * 2u + 0u] = s;
+-                            a->outSamples[i * 2u + 1u] = s;
+-                        }
+-                    }
++                    if (a->outSamples) memset(a->outSamples, 0, kRingFrames * kChannels * sizeof(int16_t));
+                     a->tone = true;
+                     startOutput(a);
+                     const uint64_t endTone = nowMs() + 450ULL;
+--- a/package/dp/NativeLegacyDisplay.cpp
++++ b/package/dp/NativeLegacyDisplay.cpp
+@@ -679,7 +679,7 @@
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical,linPa0,linPaLast;bool isUbwc;uint32_t ubwcGen;};
++    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical,linPa0,linPaLast;bool isUbwc,latched;uint32_t ubwcGen;};
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+     IOMemoryMap *mdpMap=nullptr;
+@@ -1038,7 +1038,7 @@
+         if(!iova)iova=ok?(icelandDpu?iceland_dpu_map(unsigned(pick),directPages,count):native_ufs_dpu_map(unsigned(pick),directPages,count)):0;
+         if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+         surface->retain();memory->retain();
+-        slot={surface,memory,iova,directClock,fencePa[0],fencePa[1],fencePa[2],linPa0,linPaLast,isUbwc,ubwcGen};
++        slot={surface,memory,iova,directClock,fencePa[0],fencePa[1],fencePa[2],linPa0,linPaLast,isUbwc,false,ubwcGen};
+         native_legacy_direct[1]=native_legacy_direct[1]+1;
+         return pick;
+     }
+@@ -1081,9 +1081,12 @@
+                 e1SurfTarget[0]=sfi.surf_target[0];e1SurfTarget[1]=sfi.surf_target[1];
+                 e1SurfEpoch=sfi.recovery_epoch;
+                 e1Flags=(uint16_t)(sfi.flags&0xFu);
++                // A new mapping has no confirmed scanout history. Wait for
++                // the global submission captured above on its first flip.
++                if(icelandDpu && !slot->latched)e1Flags|=1u;
+                 e1HaveSurf=true;
+                 native_legacy_e1_stats[1]=native_legacy_e1_stats[1]+1;
+-                if(sfi.flags&1u)native_legacy_e1_stats[5]=native_legacy_e1_stats[5]+1;
++                if(e1Flags&1u)native_legacy_e1_stats[5]=native_legacy_e1_stats[5]+1;
+                 else {
+                     if(sfi.flags&2u)native_legacy_e1_stats[2]=native_legacy_e1_stats[2]+1;
+                     if(sfi.flags&4u)native_legacy_e1_stats[3]=native_legacy_e1_stats[3]+1;
+@@ -1251,6 +1254,28 @@
+         stagedReady=true;
+         if(!latchRequest && !snapshotPin.hasDeferredRetire())flipStagedNow();
+     }
++    // IOMFB 26C5035r stores two unaligned pixel rectangles. Only the
++    // unscaled whole-panel case may go straight to a DPU slot or GPU copy.
++    struct SwapRects {
++        uint32_t src[4],dst[4];
++        explicit SwapRects(const OriginalLegacySwapRequest *request) {
++            const auto *p=reinterpret_cast<const unsigned char *>(request);
++            memcpy(src,p+kRequestRect0,sizeof(src));
++            memcpy(dst,p+kRequestRect1,sizeof(dst));
++        }
++        bool full(uint32_t w,uint32_t h) const {
++            return native_legacy_is_full_rect(src,w,h) && native_legacy_is_full_rect(dst,w,h);
++        }
++        bool fits(uint32_t w,uint32_t h,bool external) const {
++            return native_legacy_rect_in_bounds(dst,w,h) &&
++                   native_legacy_rect_in_bounds(src,16384,16384) && (!external || full(w,h));
++        }
++        bool backed(OSObject *surface,IOMemoryDescriptor *memory,bool half,uint64_t stride,uint64_t bytes) const {
++            return memory && memory->metaCast("IOMemoryDescriptor") &&
++                   native_legacy_rect_in_bounds(src,native_legacy_surface_width(surface),native_legacy_surface_height(surface)) &&
++                   native_legacy_surface_bounds_bpp(src[0]+src[2],src[1]+src[3],half?8u:4u,stride,bytes,memory->getLength());
++        }
++    };
+     void tryStageNext() {
+         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
+         if(!logicalPM || !bootMapping || !primary)return;
+@@ -1262,6 +1287,7 @@
+         if(!surface || !surface->metaCast("IOSurface"))return;
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        if(!SwapRects(next).full(width,height))return;
+         const uint64_t sourceStride=native_legacy_surface_stride(surface);
+         const uint64_t allocation=native_legacy_surface_allocation(surface);
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+@@ -1425,6 +1451,8 @@
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         const int prevShown=shownSlot;
++        if(icelandDpu && !pending && pendingSlot>=0 && unsigned(pendingSlot)<kDirectSlots)
++            directSlots[pendingSlot].latched=true;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+@@ -1864,9 +1892,12 @@
+         uint64_t length=(uint64_t)width*height*4;
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+-        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+-           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
++        const SwapRects rects(request);
++        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++        const bool half=nativeHalf(format,planes);
++        const bool scaled=!rects.full(width,height);
++        if(!nativeScanoutFormat(format,planes) || !rects.fits(width,height,dpOut) ||
++           !rects.backed(surface,memory,half,sourceStride,allocation) ||
+            getConsole(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+@@ -1879,9 +1910,7 @@
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
+-        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-        const bool half=nativeHalf(format,planes);
+-        if(half) {
++        if(half && !scaled) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+             static uint32_t tick;
+@@ -1929,7 +1958,7 @@
+                 }
+             }
+         }
+-        if(directOn && !half && !gpuBypass && !latchRequest && (!icelandDpu || sourceStride==directPanelStride)) {
++        if(!scaled && directOn && !half && !gpuBypass && !latchRequest && (!icelandDpu || sourceStride==directPanelStride)) {
+             const int slot=directSlot(surface,memory);
+             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+             if(slot>=0) {
+@@ -1959,11 +1988,14 @@
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
++        // The CPU must not read the IOSurface before the compositor has
++        // finished writing it. The normal fence callback resumes this head.
++        if(scaled && directOn && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
+         if(snapshotPin.deferFallbackKickIfActive())return;
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(!dpOut && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!scaled && !dpOut && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -1985,18 +2017,23 @@
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+-        if(half) {
++        if(scaled || half) {
+             if(!dpOut && !native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
++            auto *dst=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
++            const auto *src=reinterpret_cast<const void *>(source->getVirtualAddress());
++            const bool copied=scaled
++                ? native_legacy_blit_scaled(dst,bootMapping->getLength(),video.v_rowBytes,width,height,
++                      src,source->getLength(),sourceStride,rects.src,rects.dst,half,half?halfTable():nullptr,0xff000000U)
++                : convertHalfRows(dst,bootMapping->getLength(),video.v_rowBytes,src,source->getLength(),sourceStride,width,height);
++            if(!copied) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+             dpoClean();
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));if(!dpOut)native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;
+-            if(!dpOut){countFormat(9);obsPath(5);native_legacy_transfer_observed(kIOReturnSuccess,request,length);}
++            if(!dpOut){countFormat(half?9:8);obsPath(half?5:4);native_legacy_transfer_observed(kIOReturnSuccess,request,length);}
+             else if(++dpoSwaps==1u){IOLog("dpout: first half frame (%ux%u)\n",width,height);triggerClamshellOff();}
+             finishTransfer(request,false,mach_absolute_time());
+             return;
+@@ -2264,10 +2301,8 @@
+     }
+ #endif
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+-        // Qualified original request fields are packed; use memcpy for each
+-        // access. Accept only one full-frame, untransformed, nonplanar BGRA
+-        // surface with real original backing memory. No generic capability
+-        // or success is supplied for other layer/format/geometry contracts.
++        // The source is bounded by its own IOSurface. The destination and
++        // request dimensions are bounded by the unchanged physical panel.
+         auto bytes=reinterpret_cast<const unsigned char *>(request);
+         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
+         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
+@@ -2277,24 +2312,16 @@
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+                native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+-                reason=3;bool rectangles=true;
+-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+-                for(unsigned offset: rectOffsets) {
+-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+-                }
++                reason=3;
++                const SwapRects rects(request);
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+-                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
++                if(width && height && rects.fits(width,height,dpOut) && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                     reason=4;
+                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+-                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+-                    // which the request's rectangles already name as the whole display, is copied.
+                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+-                       nativeScanoutFormat(format,planes) &&
+-                       memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+-                           native_legacy_surface_allocation(surface),memory->getLength())) {
++                    if(nativeScanoutFormat(format,planes) &&
++                       rects.backed(surface,memory,nativeHalf(format,planes),native_legacy_surface_stride(surface),
++                                    native_legacy_surface_allocation(surface))) {
+                         reason=0;accepted=true;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                     } else {

@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "device": {
+    "symbol": "ipad.landscape"
+  },
+  "platform": {
+    "manages_app": true
+  },
+  "hardware": {
+    "cpu_temp": {
+      "iokit": "AppleSmartBattery",
+      "key": "CpuPTempDeciC",
+      "scale": 0.1
+    },
+    "gpu_name": "Adreno 840"
+  },
+  "default_prefs": {
+    "ShowCPU": true,
+    "ShowMemory": true,
+    "ShowBarNetwork": false,
+    "ShowPower": false,
+    "ShowPowerOnBattery": false,
+    "ShowPanelNetwork": false,
+    "ShowPanelPower": true,
+    "ShowPanelCompute": true,
+    "ShowPanelBootSwitch": false,
+    "ExpandAllDetails": true,
+    "RefreshIntervalSec": 5
+  }
+}

@@ -1,0 +1,46 @@
+# Source and licensing
+
+Original additions use the terms of the [BSD-2-Clause-Patent license](LICENSE). Existing upstream files and their modified portions retain the applicable upstream notices and terms. This tree distributes changes against the revisions in [pins.json](pins.json). Consult those source trees for file-specific licenses.
+
+- [UniXNU](https://github.com/UniXNU/UniXNU) and [SM8850 common support](https://github.com/Sunshineix/UniXNU-sm8850-common) supply the build system and platform support.
+- [UniXNU-iceland](https://github.com/zhangxucheng018/UniXNU-iceland) provides the OPD2513 source baseline. [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) and [wuji](https://github.com/ixame/wuji) supply Wi-Fi and HID work.
+- [OnePlus Pad 2 Pro macOS](https://github.com/yzddmr6/onepluspad-2pro-macos) provides a software service used when restoring the workspace. The script fetches its license alongside the pinned source.
+- [Apple XNU](https://github.com/apple-oss-distributions/xnu) is subject to its upstream licenses, including the Apple Public Source License. No proprietary Apple system image or Qualcomm or panel firmware is bundled.
+- The UEFI changes target [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium). Its license follows.
+
+Copyright (c) Andrei Warkentin. All rights reserved.
+Copyright (c) Apple Inc. All rights reserved.
+Copyright (c) ARM Limited. All rights reserved.
+Copyright (c) Bingxing Wang. All rights reserved.
+Copyright (c) DuoWoA authors. All rights reserved.
+Copyright (c) Intel Corporation. All rights reserved.
+Copyright (c) Linaro Limited. All rights reserved.
+Copyright (c) Microsoft Corporation. All rights reserved.
+Copyright (c) Samuel Tulach. All rights reserved.
+Copyright (c) The Android Open Source Project. All rights reserved.
+Copyright (c) The Linux Foundation. All rights reserved.
+Copyright (c) Travis Geiselbrecht. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+* Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in
+  the documentation and/or other materials provided with the
+  distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

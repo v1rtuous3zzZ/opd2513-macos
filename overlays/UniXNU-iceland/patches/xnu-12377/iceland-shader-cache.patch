@@ -1,0 +1,19 @@
+Match the cache name in the OPD2513 NMAdrenoMetal executable. Keep the
+NativeAdrenoMetal.bundle path and all owner and read-only bind checks.
+Reference: juniorWee/y700-gen5-macos, 0113-baldur-nm-shader-cache-view.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9830,9 +9830,9 @@
+ native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, bool covered)
+ {
+-	static const char cache[] = "/private/var/tmp/NativeAdrenoMetal.cache";
+-	static const char point[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
+-	static const char covered_point[] = "/private/var/ngpu/no-bundles/NativeAdrenoMetal.cache";
++	static const char cache[] = "/private/var/tmp/NMAdrenoMetal.cache";
++	static const char point[] = "/Library/GPUBundles/NMAdrenoMetal.cache";
++	static const char covered_point[] = "/private/var/ngpu/no-bundles/NMAdrenoMetal.cache";
+ 	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
+ 	int32_t result = 0;
+ 	uint32_t asked = 1;
+ 	vnode_t vp = NULLVP;
