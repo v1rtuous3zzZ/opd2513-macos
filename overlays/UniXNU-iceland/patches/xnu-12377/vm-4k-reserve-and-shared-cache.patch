@@ -1,0 +1,110 @@
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -442,7 +442,9 @@
+ 
+ #if !XNU_TARGET_OS_OSX
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          28
+-#else /* !XNU_TARGET_OS_OSX */
++#elif defined(__arm64__)
++#define COMPRESSOR_FREE_RESERVED_LIMIT          ((PAGE_SHIFT == 12) ? 512 : 128)
++#else
+ #define COMPRESSOR_FREE_RESERVED_LIMIT          128
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -487,15 +487,18 @@
+ 	shared_region_pager_t           pager,
+ 	vm_object_offset_t              backing_offset,
+ 	void                            *buffer,
+-	struct vm_object_fault_info     *fault_info)
++	const struct vm_object_fault_info *fault_info)
+ {
+ 	vm_object_t object = pager->srp_backing_object;
+ 	vm_page_t page, top_page;
+ 	vm_prot_t prot;
+ 	kern_return_t error_code;
+ 	vm_fault_return_t vmfr;
++	struct vm_object_fault_info local_fault;
+ 
+ retry:
++	/* A shadow walk can narrow the window even on a retry. */
++	local_fault = *fault_info;
+ 	vm_page_grab_prime();
+ 	vm_object_lock(object);
+ 	vm_object_paging_begin(object);
+@@ -503,17 +506,21 @@
+ 	prot = VM_PROT_READ;
+ 	page = VM_PAGE_NULL;
+ 	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
+-	    &error_code, FALSE, fault_info, NULL);
++	    &error_code, FALSE, &local_fault, NULL);
+ 	switch (vmfr) {
+ 	case VM_FAULT_SUCCESS:
+ 		break;
+ 	case VM_FAULT_RETRY:
+ 		goto retry;
+ 	case VM_FAULT_MEMORY_SHORTAGE:
+-		if (vm_page_wait(fault_info->interruptible)) {
++		if (vm_page_wait(local_fault.interruptible)) {
+ 			goto retry;
+ 		}
+-		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+@@ -620,6 +627,9 @@
+ 		if (buffer == NULL) {
+ 			return KERN_RESOURCE_SHORTAGE;
+ 		}
++		struct vm_object_fault_info window_fault = *fault_info;
++		window_fault.lo_offset = si->si_start + (vm_object_offset_t)page_index * v5->page_size;
++		window_fault.hi_offset = window_fault.lo_offset + v5->page_size;
+ 		while (kr == KERN_SUCCESS && os_atomic_load(&mine[part], relaxed) == SRP_PART_UNKNOWN) {
+ 			/* The last resolved part before this one holds a rebase whose chain leads further. */
+ 			uint32_t known = part;
+@@ -632,8 +642,8 @@
+ 				break;
+ 			}
+ 			kr = shared_region_pager_peek(pager,
+-			    si->si_start + (vm_object_offset_t)page_index * v5->page_size + (vm_object_offset_t)known * PAGE_SIZE,
+-			    buffer, fault_info);
++			    window_fault.lo_offset + (vm_object_offset_t)known * PAGE_SIZE,
++			    buffer, &window_fault);
+ 			if (kr == KERN_SUCCESS) {
+ 				uint32_t next;
+ 				kr = vm_shared_region_slide_part_v5(si, (vm_offset_t)buffer, 0, known, start, false, &next, 0);
+@@ -930,6 +940,10 @@
+ 					top_page = VM_PAGE_NULL;
+ 				}
+ 				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					if (panic_on_dyld_issue) {
+ 						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
+--- a/bsd/kern/kern_priv.c
++++ b/bsd/kern/kern_priv.c
+@@ -82,6 +82,7 @@
+ #endif
+ 	int error;
+ 
++#if !XNU_TARGET_OS_OSX
+ 	/*
+ 	 * CoreAnimation creates its render-server work interval as an ordinary user, and
+ 	 * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"
+@@ -91,6 +92,7 @@
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++#endif
+ 
+ 	/*
+ 	 * We first evaluate policies that may deny the granting of

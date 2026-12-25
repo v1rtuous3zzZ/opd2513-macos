@@ -1,0 +1,18 @@
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -454,6 +454,15 @@
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	const uint64_t aes = isar0 & ID_AA64ISAR0_EL1_AES_MASK;
++	gARM_FEAT_AES = aes >= ID_AA64ISAR0_EL1_AES_EN;
++	gARM_FEAT_PMULL = aes >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++	gARM_FEAT_SHA1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++	gARM_FEAT_SHA256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;

@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -1449,21 +1449,87 @@
+@@ -1449,21 +1449,98 @@
  
  bool gIOPlatformUUIDAndSerialDone = false;
  
@@ -27,6 +27,17 @@
 +static void
 +icelandPublishIdentity(IORegistryEntry *root)
 +{
++	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
++	if (product) {
++		OSObject *value = product->getProperty("artwork-display-gamut");
++		OSData *gamut = OSDynamicCast(OSData, value);
++		if (!value || (gamut && (gamut->getLength() == 4 || gamut->getLength() == 5) &&
++		    memcmp(gamut->getBytesNoCopy(), "sRGB", gamut->getLength()) == 0)) {
++			char p3[] = "P3";
++			product->setProperty("artwork-display-gamut", p3, sizeof(p3));
++		}
++		product->release();
++	}
 +	IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
 +	if (defaults) {
 +		uint32_t hpr = 1, version = 2;
@@ -99,7 +110,7 @@
  		IOPlatformExpertDevice *provider = OSDynamicCast(IOPlatformExpertDevice, getProvider());
  		assert(provider != NULL);
  		provider->generatePlatformUUID();
-@@ -2177,15 +2243,7 @@
+@@ -2177,15 +2254,7 @@
  IOPlatformExpertDevice::configureDefaults( void )
  {
  	createNVRAM();
@@ -118,15 +129,66 @@
  
 --- a/bsd/kern/hvg_sysctl.c
 +++ b/bsd/kern/hvg_sysctl.c
-@@ -185,7 +185,10 @@
- 		static char vmm_hide[256];
- 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
- 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
--		const char *active_list = NULL;
-+		// Also used by concurrent readers while the boot argument is being cached.
-+		const char *active_list =
-+		    "adid,fairplayd,fairplayd.A2,fairplaydeviceidentityd,akd,accountsd,appleaccountd,apsd,"
-+		    "cloudd,amsaccountsd,amsengagementd,AppStore,ndoagent,commerce,storedownloadd,ManagedClient";
- 		char fallback[256];
- 		if (state < 2) {
- 			int expected = 0;
+@@ -160,4 +160,34 @@
+ }
+
++#if XNU_TARGET_OS_OSX
++static TUNABLE_STR(vmm_allow, 256, "vmm-allow", "WindowServer,watchdogd");
++static TUNABLE_STR(vmm_hide, 256, "vmm-hide", "");
++
++static bool
++icelandVmmVisible(const char *name)
++{
++	bool allowed = strcmp(vmm_allow, "all") == 0 || strcmp(vmm_allow, "*") == 0 ||
++	    native_vmm_present_hidden_in_list(vmm_allow, name);
++	return allowed && !native_vmm_present_hidden_in_list(vmm_hide, name);
++}
++
++static int
++sysctl_vmm_present(__unused struct sysctl_oid *oidp,
++    __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int vmm_present = 0;
++#if defined(__arm64__)
++	extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
++	(void)IODTGetDefault("vmm-present", &vmm_present, sizeof(vmm_present));
++#endif
++	vmm_present = !!vmm_present;
++	if (vmm_present != 0 && req && req->p && proc_pid(req->p) != 0 && sysctl_req_is_user(req) &&
++	    !icelandVmmVisible(proc_best_name(req->p))) {
++		vmm_present = 0;
++		__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++	}
++	return req ? SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present)) : 0;
++}
++#else
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -217,3 +247,4 @@
+ }
++#endif
+
+ static SYSCTL_NODE(_kern, OID_AUTO, hvg,
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1642,4 +1642,10 @@
+ }
+
++int
++sysctl_req_is_user(const struct sysctl_req *req)
++{
++	return req->oldfunc == sysctl_old_user;
++}
++
+ /*
+  * Transfer function to/from user space.
+--- a/bsd/sys/sysctl.h
++++ b/bsd/sys/sysctl.h
+@@ -296,4 +296,7 @@
+ int sysctl_handle_string SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_opaque SYSCTL_HANDLER_ARGS;
++#if XNU_KERNEL_PRIVATE
++int sysctl_req_is_user(const struct sysctl_req *req);
++#endif
+ /* new interface */
+ int sysctl_io_number(struct sysctl_req *req, long long bigValue, size_t valueSize, void *pValue, int *changed);

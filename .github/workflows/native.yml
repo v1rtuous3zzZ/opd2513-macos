@@ -3,7 +3,7 @@ name: OPD2513 native source checks
 on:
   workflow_dispatch:
   push:
-    branches: [main, v43-integrated, v44-integrated, v45-integrated, v46-integrated]
+    branches: [main, v43-integrated, v44-integrated, v45-integrated, v46-integrated, v47-integrated]
 
 permissions:
   contents: read

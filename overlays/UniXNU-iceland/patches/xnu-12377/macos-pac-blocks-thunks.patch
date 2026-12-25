@@ -1,0 +1,119 @@
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -201,7 +201,8 @@
+ 
+ OSMetaClassBase::_ptf_t
+ #if defined(HAS_APPLE_PAC) && \
+-        __has_feature(ptrauth_member_function_pointer_type_discrimination)
++        __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++        __has_builtin(__builtin_load_member_function_pointer)
+ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self __attribute__((unused)),
+     void (OSMetaClassBase::*func)(void))
+ #else
+@@ -234,6 +235,55 @@
+ 		    ptrauth_key_function_pointer,
+ 		    ptrauth_function_pointer_type_discriminator(_ptf_t));
+ 	}
++#if !__has_builtin(__builtin_load_member_function_pointer)
++	/*
++	 * Without __builtin_load_member_function_pointer, a virtual member
++	 * function pointer carries a shared compiler-emitted vfpthunk rather
++	 * than a per-instance slot pointer, making override checks such as
++	 * IOServicePM fPCDFunctionOverride compare equal across subclasses.
++	 * Resolve self's vtable entry when pfn matches the arm64e vfpthunk.
++	 */
++	if (self && pfn) {
++		const uint32_t *insns = (const uint32_t *)ptrauth_strip(
++			(const void *)pfn, ptrauth_key_function_pointer);
++		if (insns[0] == 0xf9400010u &&
++		    insns[1] == 0xaa0003f1u &&
++		    (insns[2] & 0xffe0001fu) == 0xf2e00011u &&
++		    insns[3] == 0xdac11a30u &&
++		    insns[4] == 0xaa1003f1u &&
++		    insns[5] == 0xdac147f1u &&
++		    insns[6] == 0xeb11021fu &&
++		    insns[7] == 0x54000040u &&
++		    insns[8] == 0xd4388e40u &&
++		    (insns[9] & 0xff8003e0u) == 0x91000200u &&
++		    (insns[10] & 0xffc003e0u) == 0xf9400200u) {
++			uint32_t reg_a = insns[9] & 0x1fu;
++			uint32_t reg_b = insns[10] & 0x1fu;
++			size_t off_add = (size_t)(((insns[9] >> 10) & 0xfffu) <<
++			    (((insns[9] >> 22) & 1u) ? 12 : 0));
++			size_t off_ldr = (size_t)(((insns[10] >> 10) & 0xfffu) * 8u);
++			if (off_add == off_ldr &&
++			    insns[11] == (0xaa0003f0u | (reg_a << 16)) &&
++			    (insns[12] & 0xffe0001fu) == 0xf2e00010u &&
++			    insns[13] == (0xd71f0810u | (reg_b << 5))) {
++				uint16_t vptr_disc = (uint16_t)((insns[2] >> 5) & 0xffffu);
++				uint16_t entity_hash = (uint16_t)((insns[12] >> 5) & 0xffffu);
++				const void *raw_vptr = *(const void *const *)self;
++				const void *vtable = ptrauth_auth_data(raw_vptr,
++				    ptrauth_key_cxx_vtable_pointer,
++				    ptrauth_blend_discriminator(self, vptr_disc));
++				const _ptf_t *vtentryp =
++				    (const _ptf_t *)((uintptr_t)vtable + off_ldr);
++				uintptr_t auth_data =
++				    ptrauth_blend_discriminator(vtentryp, entity_hash);
++				pfn = ptrauth_auth_and_resign(*vtentryp,
++				    ptrauth_key_function_pointer, auth_data,
++				    ptrauth_key_function_pointer,
++				    ptrauth_function_pointer_type_discriminator(_ptf_t));
++			}
++		}
++	}
++#endif
+ 	return pfn;
+ #else
+ 	if (map.pTMF.delta & 1) {
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -712,14 +712,6 @@
+ 		result = true;
+ #endif
+ 	} else if (controlG) {
+-#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_calls)
+-		/* Without __builtin_load_member_function_pointer on arm64e ptrauth, OSMemberFunctionCast
+-		 * returns the shared vfpthunk for virtual methods so ptr1 == ptr2 for every subclass.
+-		 * Only treat IOCommandGate as passive; keep all other event sources active on eventChain. */
+-		if (inEventSource->getMetaClass() == controlG->getMetaClass()) {
+-			result = false;
+-		}
+-#else
+ 		void *  ptr1;
+ 		void *  ptr2;
+ 
+@@ -729,7 +721,6 @@
+ 		if (ptr1 == ptr2) {
+ 			result = false;
+ 		}
+-#endif
+ 	}
+ 
+ 	return result;
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -316,10 +316,10 @@
+ 		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+ 		    ptrauth_key_asda, newDesc);
+ #else
+-		const bool signedBlock =
+-		    ((void *)aBlock->descriptor != ptrauth_strip((void *)aBlock->descriptor, ptrauth_key_asda)) ||
+-		    (aBlock->isa != ptrauth_strip(aBlock->isa, ptrauth_key_asda));
+-		if (signedBlock) {
++		const bool signedDescriptor =
++		    (void *)aBlock->descriptor != ptrauth_strip((void *)aBlock->descriptor, ptrauth_key_asda);
++		const bool signedIsa = aBlock->isa != ptrauth_strip(aBlock->isa, ptrauth_key_asda);
++		if (signedDescriptor) {
+ 			uintptr_t oldDesc = ptrauth_blend_discriminator(
+ 			    &aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+ 			uintptr_t newDesc = ptrauth_blend_discriminator(
+@@ -337,7 +337,7 @@
+ 		_Block_call_copy_helper(result, aBlock);
+ 		// Set isa last so memory analysis tools see a fully-initialized object.
+ #if __has_feature(ptrauth_calls) && !__has_feature(ptrauth_signed_block_descriptors)
+-		if (signedBlock) {
++		if (signedIsa) {
+ 			uintptr_t newIsa = ptrauth_blend_discriminator(
+ 			    &result->isa, _Block_isa_ptrauth_discriminator);
+ 			result->isa = ptrauth_sign_unauthenticated(

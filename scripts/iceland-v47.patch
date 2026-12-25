@@ -1,0 +1,48 @@
+--- a/board.toml
++++ b/board.toml
+@@ -98,5 +98,5 @@
+ 
+ [adt.product.string]
+-"artwork-display-gamut" = "sRGB"
++"artwork-display-gamut" = "P3"
+ "product-soc-name" = "Qualcomm Snapdragon 8 Elite Gen 5"
+ 
+--- a/dts/iceland.dts
++++ b/dts/iceland.dts
+@@ -1,4 +1,13 @@
+ /dts-v1/;
+ /include/ "sm8850.dtsi"
++
++&cpu0 { unixnu,cluster-type = "E"; };
++&cpu1 { unixnu,cluster-type = "E"; };
++&cpu2 { unixnu,cluster-type = "E"; };
++&cpu3 { unixnu,cluster-type = "E"; };
++&cpu4 { unixnu,cluster-type = "E"; };
++&cpu5 { unixnu,cluster-type = "E"; };
++&cpu6 { unixnu,cluster-type = "P"; };
++&cpu7 { unixnu,cluster-type = "P"; };
+ 
+ /*
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -267,7 +267,7 @@
+                     // After an adjacent read, coalesce small sequential faults.
+                     // Never speculate across the authenticated image boundary.
+-                    if (current_.adjacent(startLba) && secs < 8u && relative < whole) {
++                    if (current_.adjacent(startLba) && secs < kMaxChunkSectors && relative < whole) {
+                         const uint64_t left = whole - relative;
+-                        const uint32_t limit = left < 8u ? uint32_t(left) : 8u;
++                        const uint32_t limit = left < kMaxChunkSectors ? uint32_t(left) : kMaxChunkSectors;
+                         if (limit > fetch) fetch = limit;
+                     }
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -28,2 +28,8 @@
+ iceland-sleep-ready.patch
+ iceland-platform-identity.patch
++iceland-amp-topology.patch
++vm-align-user-va-16k.patch
++darwin26-pipe2-clofork.patch
++macos-pac-blocks-thunks.patch
++arm64-commpage-crypto-isar0.patch
++vm-4k-reserve-and-shared-cache.patch

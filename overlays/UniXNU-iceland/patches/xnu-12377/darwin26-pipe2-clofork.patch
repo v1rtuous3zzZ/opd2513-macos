@@ -1,0 +1,128 @@
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -396,31 +396,14 @@
+ 	return pipe_common(p, 0, retval);
+ }
+ 
+-/*
+- * pipe2(int fildes[2], int flags): pipe(2) that stores both descriptors at
+- * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
+- */
++/* Darwin libc stores x0 and x1 at fildes. Flags remain in the second argument slot. */
+ int
+-pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
+-{
+-	int32_t fds[2];
+-	int error;
+-
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
++{
+ 	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
+ 		return EINVAL;
+ 	}
+-	error = pipe_common(p, uap->flags, fds);
+-	if (error) {
+-		return error;
+-	}
+-	error = copyout(fds, uap->fildes, sizeof(fds));
+-	if (error) {
+-		kauth_cred_t p_cred = current_cached_proc_cred(p);
+-
+-		(void)close_nocancel(p, p_cred, fds[0]);
+-		(void)close_nocancel(p, p_cred, fds[1]);
+-	}
+-	return error;
++	return pipe_common(p, uap->flags, retval);
+ }
+ 
+ static int
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2936,6 +2936,7 @@
+ 	switch (cmd) {
+ 	case F_DUPFD:
+ 	case F_DUPFD_CLOEXEC:
++	case F_DUPFD_CLOFORK:
+ 		if (fp_isguarded(fp, GUARD_DUP)) {
+ 			error = fp_guard_exception(p, fd, fp, kGUARD_EXC_DUP);
+ 			goto out;
+@@ -2951,11 +2952,13 @@
+ 		}
+ 		p_cred = current_cached_proc_cred(p);
+ 		error = finishdup(p, p_cred, fd, i,
+-		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC : 0, retval);
++		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC :
++		    (cmd == F_DUPFD_CLOFORK ? FP_CLOFORK : 0), retval);
+ 		goto out;
+ 
+ 	case F_GETFD:
+-		*retval = (fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0;
++		*retval = ((fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0) |
++		    ((fp->fp_flags & FP_CLOFORK) ? FD_CLOFORK : 0);
+ 		error = 0;
+ 		goto out;
+ 
+@@ -2970,6 +2973,22 @@
+ 		} else {
+ 			error = fp_guard_exception(p,
+ 			    fd, fp, kGUARD_EXC_NOCLOEXEC);
++		}
++		if (!error) {
++			/* Fork must never inherit guarded or intrinsically private descriptors. */
++			if (uap->arg & FD_CLOFORK) {
++				fp->fp_flags |= FP_CLOFORK;
++			} else if (!fp->fp_guard_attrs) {
++				switch (FILEGLOB_DTYPE(fp->fp_glob)) {
++				case DTYPE_KQUEUE:
++				case DTYPE_NETPOLICY:
++				case DTYPE_CHANNEL:
++				case DTYPE_NEXUS:
++					break;
++				default:
++					fp->fp_flags &= ~FP_CLOFORK;
++				}
++			}
+ 		}
+ 		goto out;
+ 
+--- a/bsd/sys/fcntl.h
++++ b/bsd/sys/fcntl.h
+@@ -400,6 +400,7 @@
+ 
+ #if __DARWIN_C_LEVEL >= 200809L
+ #define F_DUPFD_CLOEXEC         67      /* mark the dup with FD_CLOEXEC */
++#define F_DUPFD_CLOFORK         115     /* mark the dup with FD_CLOFORK */
+ #endif
+ 
+ /* file descriptor flags (F_GETFD, F_SETFD) */
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8100,7 +8100,7 @@
+ 	struct nameidata nd;
+ 	uint32_t wantparent = 0;
+ 
+-	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
++	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) {
+ 		return EINVAL;
+ 	}
+ 
+@@ -8118,9 +8118,6 @@
+ 	}
+ 	if (uap->flag & AT_RESOLVE_BENEATH) {
+ 		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
+-	}
+-	if (uap->flag & AT_UNIQUE) {
+-		nd.ni_flag |= NAMEI_UNIQUE;
+ 	}
+ 	error = nameiat(&nd, uap->fd);
+ 	if (error) {
+@@ -13941,6 +13938,9 @@
+ 	if (options & FSOPT_NOFOLLOW_ANY) {
+ 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+ 	}
++	if (options & FSOPT_RESOLVE_BENEATH) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
++	}
+ 	if (options & FSOPT_UNIQUE) {
+ 		nd.ni_flag |= NAMEI_UNIQUE;
+ 	}

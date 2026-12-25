@@ -47,8 +47,56 @@ assert 'mac-address-wifi0' in (pkg / 'wifi/IcelandWifiAddress.h').read_text()
 assert 'nw_wifi_m3_request' not in wifi
 
 
+
+# Compile the post-image of individual kernel hunks without requiring an XNU SDK.
+def post_image(name):
+    lines = (patches / (name + '.patch')).read_text().splitlines(True)
+    return ''.join(line[1:] for line in lines
+                   if line.startswith((' ', '+')) and not line.startswith('+++'))
+
+
+board = (pkg.parent / 'board.toml').read_text()
+assert '"artwork-display-gamut" = "P3"' in board
+assert 'cpufreq-cap=2400' in board and 'iceland-gpu-dcvs=1' in board
+assert 'vmm-allow=' not in board and 'vmm-hide=' not in board
+dts = (pkg.parent / 'dts/iceland.dts').read_text()
+for i, kind in enumerate('EEEEEEPP'):
+    assert f'&cpu{i} {{ unixnu,cluster-type = "{kind}"; }};' in dts
+series = (patches / 'series').read_text().splitlines()
+for name in ('iceland-amp-topology', 'vm-align-user-va-16k', 'darwin26-pipe2-clofork',
+             'macos-pac-blocks-thunks', 'arm64-commpage-crypto-isar0', 'vm-4k-reserve-and-shared-cache'):
+    assert series.count(name + '.patch') == 1
+amp = post_image('iceland-amp-topology')
+assert '#define __ARM_AMP__' in amp and '#define CONFIG_SCHED_EDGE_OPT_OUT' in amp
+assert 'ecore_set == NULL || pcore_set == NULL' in amp and 'NO_ECORE' not in amp
+for field in ('cluster_type', 'cluster_id', 'l2_cache_size', 'l2_cache_id'):
+    assert f'in_processor_info->{field} = cpu->{field};' in amp
+assert 'ml_cpu_info->l2_cache_size = cpu->l2_cache_size' in amp
+align = post_image('vm-align-user-va-16k')
+assert 'vm_map_is_64bit(map)' in align and '!vm_kernel_map_is_kernel(map)' in align
+assert 'mask |= SIXTEENK_PAGE_MASK' in align and 'dyld_mask |= SIXTEENK_PAGE_MASK' in align
+assert 'vm_map_store_find_space_random(map, range, size, mask, rsv)' in align
+assert 'aslr_page_offset <<= aslr_shift' in align and 'slide <<= aslr_shift' in align
+darwin = post_image('darwin26-pipe2-clofork')
+assert 'copyout(' not in darwin and 'F_DUPFD_CLOFORK' in darwin
+assert 'AT_UNIQUE' not in darwin and 'FSOPT_RESOLVE_BENEATH' in darwin
+assert 'NAMEI_RESOLVE_BENEATH' in darwin and 'FP_CLOFORK) ? FD_CLOFORK' in darwin
+pac = post_image('macos-pac-blocks-thunks')
+assert 'ptrauth_auth_data(raw_vptr' in pac and 'ptrauth_auth_and_resign(*vtentryp' in pac
+assert 'if (signedDescriptor)' in pac and 'if (signedIsa)' in pac
+hot = post_image('iceland-hotpaths')
+assert 'UBSAN_MINIMAL_RUNTIME := DEBUG' in hot and 'IOKIT_BASE iotracking' in hot
+assert 'ubsan_minimal' not in next(line for line in hot.splitlines() if 'VM_DEV =' in line)
+reserve = post_image('vm-4k-reserve-and-shared-cache')
+assert '((PAGE_SHIFT == 12) ? 512 : 128)' in reserve
+assert 'local_fault = *fault_info;' in reserve and 'buffer, &window_fault' in reserve
+assert 'kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING' in reserve
+assert reserve.index('#if !XNU_TARGET_OS_OSX', reserve.index('int error;')) < reserve.index('priv == PRIV_WORK_INTERVAL')
+
+
 code = r'''
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -222,7 +270,7 @@ struct OSString:Object {
     void release(){delete this;}
 };
 struct IORegistryEntry {
-    OSData raw,chip,hpr,version;
+    OSData raw,chip,hpr,version,gamut;
     OSString serial;
     static IORegistryEntry *fromPath(const char*,int);
     void release(){}
@@ -230,36 +278,85 @@ struct IORegistryEntry {
         if(!strcmp(key,kIOPlatformSerialNumberKey))return serial.text.empty()?nullptr:&serial;
         if(!strcmp(key,"serial-number"))return &raw;
         if(!strcmp(key,"unique-chip-id"))return &chip;
-        auto *v=!strcmp(key,"insecure_hpr")?&hpr:&version;
+        auto *v=!strcmp(key,"artwork-display-gamut")?&gamut:!strcmp(key,"insecure_hpr")?&hpr:&version;
         return v->bytes.empty()?nullptr:v;
     }
     void setProperty(const char *key,void *ptr,unsigned len){
-        auto &v=!strcmp(key,"insecure_hpr")?hpr:version;
+        auto &v=!strcmp(key,"artwork-display-gamut")?gamut:!strcmp(key,"insecure_hpr")?hpr:version;
         auto *p=static_cast<unsigned char*>(ptr);
         v.bytes.assign(p,p+len);
     }
     void setProperty(const char *key,OSString *v){
         assert(!strcmp(key,kIOPlatformSerialNumberKey));serial.text=v->text;
     }
-} defaults,chosen;
+} defaults,chosen,product;
 IORegistryEntry *IORegistryEntry::fromPath(const char *path,int){
+    if(!strcmp(path,"/product"))return &product;
     assert(!strcmp(path,"/defaults") || !strcmp(path,"/chosen"));
     return !strcmp(path,"/defaults")?&defaults:&chosen;
 }
+using OSObject = Object;
 #define OSDynamicCast(T,v) dynamic_cast<T*>(v)
-''' + span(identity, 'static void\nicelandSerial', '\t\tOSData *data = OSDynamicCast(OSData, getProvider()') + span(
-    matcher, 'static bool\nnative_vmm_present_hidden_in_list', '\tif (vmm_present') + r'''
+''' + span(identity, 'static void\nicelandSerial', '\t\tOSData *data = OSDynamicCast(OSData, getProvider()') + r'''
+struct Process { int pid; const char *name; };
+struct sysctl_req { Process *p; int oldfunc; };
+struct sysctl_oid {};
+constexpr int sysctl_old_user = 1;
+int dt_vmm_present = 1;
+extern "C" int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize){
+    assert(!strcmp(key,"vmm-present") && infoSize==sizeof(int));
+    memcpy(infoAddr,&dt_vmm_present,sizeof(int));
+    return 0;
+}
+int proc_pid(Process *p){return p->pid;}
+const char *proc_best_name(Process *p){return p->name;}
+#define SYSCTL_OUT(req,p,len) (*(p))
+#define TUNABLE_STR(var,n,arg,value) char var[n] = value
+#define __arm64__ 1
+''' + span(matcher, 'volatile uint32_t native_vmm_hide_hits', '\tif (vmm_present') + span(
+    identity, 'int\nsysctl_req_is_user', '#if XNU_KERNEL_PRIVATE') + span(
+    identity, 'static TUNABLE_STR', '#else').replace('__unused', '[[maybe_unused]]') + r'''
+#undef __arm64__
+#undef TUNABLE_STR
+#undef SYSCTL_OUT
 void run(){
-''' + identity[identity.index('const char *active_list ='):] + r'''
-    for(auto name:{"adid","fairplayd","fairplayd.A2","fairplaydeviceidentityd","akd","accountsd",
-                   "appleaccountd","apsd","cloudd","amsaccountsd","amsengagementd","AppStore",
-                   "ndoagent","commerce","storedownloadd","ManagedClient"})
-        assert(native_vmm_present_hidden_in_list(active_list,name));
-    for(auto name:{"WindowServer","Sandbox","AMFI","watchdogd","ak","adid2","fairplayd.A",""})
-        assert(!native_vmm_present_hidden_in_list(active_list,name));
-    for(auto opt:{"0","none",""}) assert(!native_vmm_present_hidden_in_list(opt,"adid"));
+    auto query=[](const char *name, int pid=1, int user=1){
+        Process p{pid,name};
+        sysctl_req req{&p,user};
+        return sysctl_vmm_present(nullptr,nullptr,0,&req);
+    };
+    for(auto name:{"WindowServer","watchdogd"})assert(query(name)==1);
+    assert(query("Sandbox",0)==1 && query("Finder",42,0)==1 && native_vmm_hide_hits==0);
+    dt_vmm_present = 0;
+    assert(query("WindowServer")==0 && query("Sandbox",0)==0 && native_vmm_hide_hits==0);
+    dt_vmm_present = 1;
+    for(auto name:{"System Settings","AboutExtension","AppleIDSettings","adid","akd","cdpd",
+                   "TrustedPeersHelper","bluetoothd","BlueTool","corebrightnessd","AppStore",
+                   "ManagedClient","Finder","Safari","codex","sysctl","WindowServerX",""}){
+        auto hits=native_vmm_hide_hits;
+        assert(query(name)==0 && native_vmm_hide_hits==hits+1);
+    }
+    strcpy(vmm_allow,"Finder,sysctl");
+    assert(query("Finder") && !query("WindowServer") && !query("Find"));
+    strcpy(vmm_hide,"Finder,WindowServer");
+    for(auto opt:{"all","*"}){
+        strcpy(vmm_allow,opt);
+        assert(query("corebrightnessd") && !query("Finder") && !query("WindowServer"));
+    }
+    for(auto opt:{"0","none"}){
+        strcpy(vmm_allow,opt);
+        assert(!query("watchdogd") && query("watchdogd",0));
+    }
     IORegistryEntry root;
+    const std::vector<unsigned char> p3{'P','3',0};
     icelandPublishIdentity(&root);
+    assert(product.gamut.bytes==p3);
+    product.gamut.bytes={'s','R','G','B',0};
+    icelandPublishIdentity(&root);
+    assert(product.gamut.bytes==p3);
+    product.gamut.bytes={'P','3','A',0};
+    icelandPublishIdentity(&root);
+    assert(product.gamut.bytes[2]=='A');
     assert(defaults.hpr.bytes==std::vector<unsigned char>({1,0,0,0}));
     assert(defaults.version.bytes==std::vector<unsigned char>({2,0,0,0}));
     assert(root.serial.text.size()==12);
@@ -419,12 +516,12 @@ void checkStorage(){
         assert(c.status==0 && c.bytes==n*512u && !w.copying_);
         assert(!memcmp(b.b.data(),disk.data()+first*512,n*512));
     };
-    for(unsigned i=0;i<=8;++i)read(8*i,8,false);
-    assert(reads==2);
+    for(unsigned i=0;i<=28;++i)read(8*i,8,false);
+    assert(reads==2 && w.current_.count==28);
     read(12,4,false);
     assert(reads==2);
     failAbove=1;
-    read(72,8,false);
+    read(29*8,8,false);
     assert(reads==4 && w.current_.count==1);
     failAbove=28;
     read(1008,8,false);
@@ -467,7 +564,103 @@ void checkHint(){
     now=400000000;iceland_ufs_read_activity();assert(wakes==1 && gReadUntilNs==188000000);
     gCpuSleepLocked=1;now=200000000;iceland_ufs_read_activity();assert(wakes==1);
 }
+
+namespace kernelTest {
+struct Cpu { uint32_t phys_id, l2_cache_size=0, l2_cache_id=0; int type=0; };
+struct Iterator { Cpu *next, *end; };
+constexpr int kSuccess=0, ML_READPROP_MANDATORY=-1;
+int SecureDTInitEntryIterator(Iterator entry,Iterator *iter){*iter=entry;return kSuccess;}
+int SecureDTIterateEntries(Iterator *iter,Cpu **child){
+    if(iter->next==iter->end)return -1;
+    *child=iter->next++;return kSuccess;
+}
+uint32_t ml_readprop(Cpu *c,const char *key,int){
+    return !strcmp(key,"reg")?c->phys_id:c->type;
+}
+void parse(std::vector<Cpu> &cpus){
+    Iterator entry{cpus.data(),cpus.data()+cpus.size()},iter=entry;
+    Cpu *child;
+    int err;
+''' + span(amp, 'bool low_affinity', '#endif') + r'''
+    while(SecureDTIterateEntries(&iter,&child)==kSuccess){
+        Cpu *cpu=child;
+        int cluster_type=cpu->type;
+''' + span(amp, 'const bool prime', '#endif') + r'''
+        cpu->type=cluster_type;
+    }
+}
+using proc_t=int;
+struct pipe2_args { int flags; };
+enum { O_CLOEXEC=1,O_CLOFORK=2,O_NONBLOCK=4,FD_CLOFORK=2,FP_CLOFORK=2,
+       DTYPE_KQUEUE=10,DTYPE_NETPOLICY,DTYPE_CHANNEL,DTYPE_NEXUS };
+int pipe_common(proc_t,int flags,int32_t *retval){
+    retval[0]=23;retval[1]=24;return flags==7?0:1;
+}
+int
+''' + span(darwin, 'pipe2(proc_t', '\nstatic int') + r'''
+#define FILEGLOB_DTYPE(x) (x)
+int setfd(int flags,int arg,int dtype=0,int guard=0,int error=0){
+    struct File {int fp_flags,fp_guard_attrs,fp_glob;} file{flags,guard,dtype}, *fp=&file;
+    struct Args {int arg;} args{arg}, *uap=&args;
+''' + span(darwin, 'if (!error)', 'goto out;') + r'''
+    return fp->fp_flags;
+}
+using vm_map_offset_t=uint64_t;
+using vm_map_size_t=uint64_t;
+#define os_add_overflow __builtin_add_overflow
+constexpr int KERN_NO_SPACE=0;
+uint64_t place(uint64_t lo,uint64_t hi,uint64_t size,uint64_t mask,uint64_t seed){
+    struct {uint64_t min_address,max_address;} range{lo,hi};
+    auto early_random=[&](){return seed;};
+''' + span(align, 'vm_map_offset_t min_addr;', 'assert(VM_MAP_PAGE_ALIGNED') + r'''
+    uint64_t address;
+''' + span(align, 'address = (min_addr', 'slot = vm_map_store_lookup') + r'''
+    return address;
+}
+constexpr int ID_AA64ISAR0_EL1_AES_MASK=0xf0,ID_AA64ISAR0_EL1_AES_EN=0x10,
+    ID_AA64ISAR0_EL1_AES_PMULL_EN=0x20,ID_AA64ISAR0_EL1_SHA1_MASK=0xf00,
+    ID_AA64ISAR0_EL1_SHA1_EN=0x100,ID_AA64ISAR0_EL1_SHA2_MASK=0xf000,
+    ID_AA64ISAR0_EL1_SHA2_EN=0x1000,kHasARMv8Crypto=1;
+int capabilities(uint64_t isar0){
+    int bits=0;
+    bool gARM_FEAT_AES,gARM_FEAT_PMULL,gARM_FEAT_SHA1,gARM_FEAT_SHA256;
+''' + additions(patches / 'arm64-commpage-crypto-isar0.patch').split('#else\n')[1] + r'''
+    return bits;
+}
+void run(){
+    std::vector<Cpu> sm{{0},{0x100},{0x200},{0x300},{0x400},{0x500},{0x10000},{0x10100}};
+    parse(sm);
+    for(unsigned i=0;i<8;++i){
+        assert(sm[i].type==(i<6?'E':'P') && sm[i].l2_cache_id==(i<6?0u:1u));
+        assert(sm[i].l2_cache_size==12*1024*1024);
+    }
+    std::vector<Cpu> qemu{{0}}, explicitDT{{0,4096,7,'P'},{0x10000,0,0,'E'}};
+    parse(qemu);parse(explicitDT);
+    assert(qemu[0].type=='E' && !qemu[0].l2_cache_size);
+    assert(explicitDT[0].type=='P' && explicitDT[0].l2_cache_id==7 && explicitDT[1].type=='E');
+    int32_t fds[2]={};
+    pipe2_args args{8};
+    assert(pipe2(0,&args,fds)==EINVAL && !fds[0]);
+    args.flags=7;
+    assert(pipe2(0,&args,fds)==0 && fds[0]==23 && fds[1]==24);
+    assert(setfd(1,2)==3 && setfd(3,0)==1 && setfd(3,0,0,1)==3 && setfd(1,2,0,0,1)==1);
+    for(auto kind:{DTYPE_KQUEUE,DTYPE_NETPOLICY,DTYPE_CHANNEL,DTYPE_NEXUS})
+        assert(setfd(3,0,kind)==3);
+    for(auto mask:{0x3fffu,0xffffu}){
+        assert(!place(UINT64_MAX-10,UINT64_MAX,4096,mask,0));
+        assert(!place(0x1001,0x4000,4096,mask,0));
+        for(unsigned seed=0;seed<1000000;seed+=4093){
+            auto va=place(0x1001,0x100000,4096,mask,seed);
+            assert(va>=0x1001 && va+4096<=0x100000 && !(va & mask));
+        }
+    }
+    assert(capabilities(0x1120) && capabilities(0x2120));
+    for(auto partial:{0,0x1110,0x1020,0x120})assert(!capabilities(partial));
+    puts("PASS: V47 identity, topology, pipe2, CLOFORK, VA alignment and ISAR0");
+}
+}
 int main(){
+    kernelTest::run();
     checkSlots();checkStorage();checkHint();checkPower();checkServices();suspendTest::run();radioTest::run();identityTest::run();
     puts("PASS: 256 direct slot states, concurrent immutable reads, I/O errors and write bounds, input tail and sleep");
 }
