@@ -33,6 +33,7 @@ jobs:
         run: |
           python3 -B scripts/monitor/test-temperatures.py
           python3 -B scripts/monitor/test-guard.py
+          python3 -B scripts/test-login-keyboard.py
           python3 -B scripts/host/test_android_relay.py
           for profile in full developer; do
             python3 -B scripts/stage-desktop.py "$profile" "$RUNNER_TEMP/$profile"

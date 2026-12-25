@@ -18,6 +18,12 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## Login without a physical keyboard
+
+Both desktop packages include `/Library/LaunchAgents/org.unixnu.opd2513.login-keyboard.plist`. It runs once in the LoginWindow session, leaves Switch Control alone and requests the system Accessibility Keyboard if it is off. It uses the [Erhai keyboard agent's](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/userland/osk/erhai-osk.m) UniversalAccessCore API. This private interface depends on the OS build. No keyboard input or login credentials are handled by the agent. The two-volume-button shortcut remains available in the driver.
+
+The file stays on Data across RAM boots. To remove it, omit it from subsequent payloads and remove that one plist as an administrator before the next login window. Existing Aqua desktop preferences are independent.
+
 ## Monitoring and USB behavior
 
 The input driver requests a 200 ms boost when it publishes an active contact report. Holding a finger still does not renew the request on every SPI poll. The duration follows the [Erhai governor](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/thermal/Governor.h). The OPD2513 frequency ceiling and thermal controls still apply.

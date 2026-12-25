@@ -43,6 +43,17 @@ done
                         break
                     time.sleep(.01)
                 p.stdin.close()
+            if mode not in ('no-heartbeat', 'disconnect'):
+                deadline = time.monotonic() + 6
+                while p.poll() is None and time.monotonic() < deadline:
+                    try:
+                        p.wait(timeout=.3)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            p.stdin.write(b'\n')
+                            p.stdin.flush()
+                        except BrokenPipeError:
+                            break
             p.wait(timeout=5)
             output = p.stdout.read().decode()
             assert (p.returncode == 0) == (mode == 'ok'), (mode,p.returncode,output)
