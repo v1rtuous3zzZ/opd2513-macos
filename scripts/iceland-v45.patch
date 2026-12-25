@@ -1,0 +1,279 @@
+diff --git a/package/IcelandUfs.cpp b/package/IcelandUfs.cpp
+index 6b20bb7..ce47208 100644
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -28,8 +28,18 @@ class IcelandUfsWindow : public IOBlockStorageDevice {
+     // works on the next request. The reserve is guarded by the shared UFS lock.
+     uint8_t *copySlot_ = nullptr;
+     bool copying_ = false;
+-    uint64_t cachedLba_ = 0;
+-    uint32_t cachedSectors_ = 0;
++    // Use the two existing buffers for interleaved faults (code and metadata).
++    // Only the primary buffer can be in use outside the controller lock.
++    struct Span {
++        uint64_t lba;
++        uint32_t count;
++        bool contains(uint64_t first, uint32_t sectors) const {
++            const uint64_t delta = first - lba;
++            return delta < count && sectors <= count - delta;
++        }
++        bool adjacent(uint64_t first) const { return count && first - lba == count; }
++    };
++    Span current_{}, previous_{};
+     bool online_ = false;
+     char product_[64] = {};
+
+@@ -158,7 +168,7 @@ bool IcelandUfsWindow::start(IOService *provider)
+         setProperty("IcelandVolumeUUID", spec_.volume_uuid);
+     }
+
+-    cachedSectors_ = 0;
++    current_ = previous_ = {};
+     online_ = true;
+     registerService();
+     return true;
+@@ -236,13 +246,19 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+             }
+         } else {
+             const bool overlap = copySlot_ && !copying_;
++            if (!overlap) {
++                // A nested read owns bounce_ until its locked copy finishes.
++                previous_.count = 0;
++            } else if (!current_.contains(startLba, secs) &&
++                       (previous_.contains(startLba, secs) || !current_.adjacent(startLba))) {
++                // Promote a hit or replace the older stream. Never swap while
++                // another request is copying from copySlot_ without the lock.
++                uint8_t *tmp = copySlot_; copySlot_ = bounce_; bounce_ = tmp;
++                const Span old = current_; current_ = previous_; previous_ = old;
++            }
+             uint8_t *data = overlap ? copySlot_ : bounce_;
+-            // Immutable OS/SystemOS/App windows only. Reuse the completed
+-            // staging buffer without extra wired pages. Never touch the buffer
+-            // while a previous client copies it with the controller lock dropped.
+-            const uint64_t delta = startLba - cachedLba_;
+-            if (overlap && delta < cachedSectors_ && secs <= cachedSectors_ - delta) {
+-                data += delta * kUfsSectorBytes;
++            if (overlap && current_.contains(startLba, secs)) {
++                data += (startLba - current_.lba) * kUfsSectorBytes;
+             } else {
+                 uint32_t fetch = secs;
+                 if (overlap) {
+@@ -250,12 +266,12 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+                     const uint64_t whole = spec_.size_bytes / kUfsSectorBytes;
+                     // After an adjacent read, coalesce small sequential faults.
+                     // Never speculate across the authenticated image boundary.
+-                    if (cachedSectors_ && delta == cachedSectors_ && secs < 8u && relative < whole) {
++                    if (current_.adjacent(startLba) && secs < 8u && relative < whole) {
+                         const uint64_t left = whole - relative;
+                         const uint32_t limit = left < 8u ? uint32_t(left) : 8u;
+                         if (limit > fetch) fetch = limit;
+                     }
+-                    cachedSectors_ = 0;
++                    current_.count = 0;
+                 }
+                 int rc = opd_ufs_unixnu_read(startLba, fetch, data);
+                 // An error outside the demand range must not fail an otherwise
+@@ -269,8 +285,7 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+                     break;
+                 }
+                 if (overlap) {
+-                    cachedLba_ = startLba;
+-                    cachedSectors_ = fetch;
++                    current_ = {startLba, fetch};
+                 }
+             }
+             // The hardware transaction is complete. Other windows, the APFS
+diff --git a/package/adreno840/IcelandGpuPower.cpp b/package/adreno840/IcelandGpuPower.cpp
+index 9e47cc0..8ab578e 100644
+--- a/package/adreno840/IcelandGpuPower.cpp
++++ b/package/adreno840/IcelandGpuPower.cpp
+@@ -915,6 +915,7 @@ static uint32_t gpuDcvsLevelFor(uint64_t hz, uint32_t top) {
+ extern "C" void iceland_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
+ extern "C" int32_t iceland_soc_max_temp_deci(void) __attribute__((weak_import));
+ extern "C" int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
++extern "C" bool iceland_panel_dark(void);
+ extern "C" volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
+ static void gpuDcvsThread(void *, wait_result_t) {
+     uint32_t topMax = IHF_GPU_LEVELS - 1, arg = 0, minLevel = 1;
+@@ -1061,7 +1062,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
+         gBusySmoothQ4 = (gBusySmoothQ4 * 3u + (clampedBusy << 4)) >> 2;
+         const uint32_t smoothBusy = (gBusySmoothQ4 + 8u) >> 4;
+         __atomic_store_n(&gGpuLiveBusyPct, smoothBusy, __ATOMIC_RELEASE);
+-        const bool uiBurstActive = (t < uiBurstUntil);
++        const bool dark = iceland_panel_dark();
++        const bool uiBurstActive = !dark && (t < uiBurstUntil);
+         // Keep CPU clusters boosted during continuous window drag/compositing (works for mouse, trackpad & touch)
+         // or genuinely sustained GPU workloads, while staying silent on 1 Hz idle ticks.
+         if (&iceland_gpu_activity_notify) {
+@@ -1104,12 +1106,12 @@ static void gpuDcvsThread(void *, wait_result_t) {
+                 }
+             }
+         }
+-        const bool lpmOn = (&iceland_pm_lpm != nullptr) &&
+-                           (__atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
++        const bool lpmOn = dark || ((&iceland_pm_lpm != nullptr) &&
++                           (__atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u));
+         uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
+         if (lpmOn && uiFloorLvl < top) top = uiFloorLvl;
+         const bool inputActive = (t < __atomic_load_n(&gGpuInputBoostUntil, __ATOMIC_ACQUIRE));
+-        const bool uiActive = inputActive || uiBurstActive;
++        const bool uiActive = !dark && (inputActive || uiBurstActive);
+         uint32_t floor = minLevel;
+         const uint32_t activeUiLvl = lpmOn ? uiFloorLvl : uiDragFloorLvl;
+         if (uiActive && activeUiLvl > floor) floor = activeUiLvl;
+diff --git a/package/power/IcelandBacklight.cpp b/package/power/IcelandBacklight.cpp
+index 639616b..9a41d1a 100644
+--- a/package/power/IcelandBacklight.cpp
++++ b/package/power/IcelandBacklight.cpp
+@@ -57,6 +57,7 @@ void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklig
+ void iceland_backlight_probe(void);
+ void iceland_backlight_sleep(bool dark);
+ void iceland_backlight_display_power(bool on);
++bool iceland_panel_dark(void);
+ }
+
+ namespace {
+@@ -255,9 +256,7 @@ uint32_t shownFrames(bool &counted) {
+ bool applyHardwareLevel(uint32_t requested, bool force) {
+     if (!gTlmmVa || !gBusLock) return false;
+     if (requested > kMaxLevel) requested = kMaxLevel;
+-    const bool dark = (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u) ||
+-                      (__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u) ||
+-                      (__atomic_load_n(&gClamshellDark, __ATOMIC_ACQUIRE) != 0u);
++    const bool dark = iceland_panel_dark();
+     const uint32_t shown = dark ? 0u : requested;
+
+     IOLockLock(gBusLock);
+@@ -621,6 +620,12 @@ const OSMetaClass *IcelandBacklight::getMetaClass() const {
+ OSMetaClassConstructorInit(IcelandBacklight, IOService, )
+ OSDefineDefaultStructors(IcelandBacklight, IOService)
+
++extern "C" bool iceland_panel_dark(void) {
++    return __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
++           __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) ||
++           __atomic_load_n(&gClamshellDark, __ATOMIC_ACQUIRE);
++}
++
+ extern "C" void iceland_backlight_sleep(bool dark) {
+     if (!gTlmmVa) return;
+     if (dark) {
+diff --git a/package/power/IcelandBatteryProbe.cpp b/package/power/IcelandBatteryProbe.cpp
+index ca7a824..2e130af 100644
+--- a/package/power/IcelandBatteryProbe.cpp
++++ b/package/power/IcelandBatteryProbe.cpp
+@@ -232,6 +232,11 @@ struct BatterySnapshot {
+     int adapter_mv, adapter_ma, adapter_watts;
+     int usb_type, usb_icl_ma, usb_max_ma;
+     int oplus_chg_type, oplus_pd_active, oplus_pd_svooc;
++
++    bool isCharging(bool pumpActive) const {
++        return present && external_known && external && status_known && !fully_charged &&
++               current_ma > 0 && (charging || pumpActive);
++    }
+ };
+
+ struct IcelandBattmgr {
+@@ -905,7 +910,9 @@ void bmSnapshot(const IcelandBattmgr *b, BatterySnapshot *s) {
+     s->fully_charged = s->external && (status == 4 || s->percent == 100);
+     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+     s->voltage_mv = has(BmVoltage) ? (val(BmVoltage) / 1000) : 0;
+-    s->current_ma = has(BmCurrent) ? (-val(BmCurrent) / 1000) : 0;
++    // Positive is current entering the cell. A USB source can be online
++    // while the display and SoC draw more than the adapter supplies.
++    s->current_ma = has(BmCurrent) ? int(-int64_t(val(BmCurrent)) / 1000) : 0;
+
+     if (has(BmTemperature)) {
+         int32_t t = val(BmTemperature);
+@@ -1087,8 +1094,9 @@ public:
+         IcelandSuperVoocTelemetry sv = {};
+         const bool hasSv = (iceland_supervooc_get_telemetry && iceland_supervooc_get_telemetry(&sv) == 0);
+         const bool svCpActive = hasSv && (sv.active_mode >= 2u) && (sv.vbus_mv > 4200);
++        const bool charging = s.isCharging(svCpActive);
+         if (s.external_known && s.status_known) {
+-            setIsCharging((s.charging != 0) || svCpActive);
++            setIsCharging(charging);
+             setFlag("FullyCharged", s.fully_charged != 0);
+         }
+         setAtCriticalLevel(s.critical != 0);
+@@ -1107,8 +1115,8 @@ public:
+         const unsigned cyc = (unsigned)(s.cycles > 0 ? s.cycles : 1);
+         setCycleCount(cyc);
+         setNum("DesignCycleCount9C", 1000);
+-        setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
+-                                    : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
++        const int remaining = charging ? s.time_to_full_min : s.current_ma < 0 ? s.time_to_empty_min : -1;
++        setTimeRemaining(remaining >= 0 ? remaining : 0xffff);
+         if (s.temperature_valid) setNum("Temperature", s.temperature);
+         setNum("AppleRawCurrentCapacity", s.raw_mah > 0 ? s.raw_mah : (int64_t)curMah);
+         setNum("AppleRawMaxCapacity", fullMah);
+@@ -1117,7 +1125,7 @@ public:
+         setNum("PermanentFailureStatus", 0);
+         setNum("MaximumCapacityPercent", 100);
+         setNum("AvgTimeToEmpty", s.time_to_empty_min >= 0 ? s.time_to_empty_min : 65535);
+-        setNum("AvgTimeToFull", s.time_to_full_min >= 0 ? s.time_to_full_min : 65535);
++        setNum("AvgTimeToFull", charging && s.time_to_full_min >= 0 ? s.time_to_full_min : 65535);
+         setStr("BatteryHealth", "Good");
+         setStr("Serial", "OPD2513BATT0001");
+         setStr("Battery Serial", "OPD2513BATT0001");
+diff --git a/package/power/IcelandCpuFreqProbe.cpp b/package/power/IcelandCpuFreqProbe.cpp
+index f0bfab6..d7966ab 100644
+--- a/package/power/IcelandCpuFreqProbe.cpp
++++ b/package/power/IcelandCpuFreqProbe.cpp
+@@ -33,6 +33,7 @@ int32_t iceland_soc_max_temp_deci(void);
+ int32_t iceland_cpu_temp_deci(unsigned domain);
+ uint32_t iceland_cpu_temp_checks(void);
+ int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
++bool iceland_panel_dark(void);
+ extern volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
+ void iceland_thermal_update_iopm(uint32_t warn, uint32_t cpuSpeedPct) __attribute__((weak_import));
+ void iceland_cpu_telemetry(uint32_t out[8]);
+@@ -598,7 +599,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
+
+             // Compute per-cluster target OPP independently and apply via PDP fast-channel
+             const bool reading = coolSample && tNs < __atomic_load_n(&gReadUntilNs, __ATOMIC_ACQUIRE);
+-            const bool lpmActive = (&iceland_pm_lpm != nullptr &&
++            const bool lpmActive = iceland_panel_dark() || (&iceland_pm_lpm != nullptr &&
+                                     __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
+             for (unsigned d = 0; d < scanDomains; ++d) {
+                 if (!domTarget[d]) continue;
+diff --git a/package/wifi/IcelandWifiNet.cpp b/package/wifi/IcelandWifiNet.cpp
+index 06bcd5c..a98985b 100644
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -51,6 +51,8 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
+                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
+ extern "C" void sheng_ethernet_wifi_link(bool up);
+ extern "C" ifnet_t sheng_ethernet_ifnet(void);
++extern "C" errno_t ifnet_set_link_quality(ifnet_t, int);
++extern "C" int ifnet_link_quality(ifnet_t);
+ #else
+ #define SHENG_WIFI_ETHERNET 0
+ #endif
+@@ -1131,14 +1133,26 @@ void log_busy() {
+   log(6, "%s", line);
+ }
+
++#if SHENG_WIFI_ETHERNET
++// XNU IFNET_LQM_THRESH_* for the 802.11 interface. Never use ABORT for weak RSSI.
++// The existing station worker also sees late ifnet attachment and silent teardown.
++void sync_link_quality(ifnet_t net, const nw_wifi_status &st) {
++  enum { off = -2, minimal = 20, poor = 50, good = 100 };
++  const int quality = st.state != NW_STA_UP ? off :
++                      st.signal_dbm >= -75 ? good : st.signal_dbm >= -82 ? poor : minimal;
++  if (ifnet_link_quality(net) != quality) (void)ifnet_set_link_quality(net, quality);
++}
++#endif
++
+ // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
+ void trafficLog(void *, wait_result_t) {
+   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
+   for (unsigned second = 1;; ++second) {
+-    IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
++    IOSleep(1000); nw_wifi_status st; visible_status(st);
+     age_rx_spares();
+ #if SHENG_WIFI_ETHERNET
+     if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }
++    sync_link_quality(gIf, st);
+ #endif
+     if (diagnostics && second % 10 == 0) {
+       nw_control_stats control{}; nw_wifi_control_stats_get(&control);

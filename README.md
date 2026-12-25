@@ -18,6 +18,14 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## V45 integration
+
+The existing Wi-Fi station worker reports the authorized link's signal quality to XNU, including disconnect and late interface attachment. This follows [Erhai's Wi-Fi policy](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h#L130-L142). This change addresses network availability for push services. Apple Account provisioning remains unverified.
+
+The backlight's screen-off state selects the existing low-power limits for both CPU clusters and the GPU. It leaves the OS preference, wake gestures and platform suspend setting intact. As in [Erhai's battery mapping](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/power/PowerSourceMap.h), positive battery current is required before reporting charging. Source negotiation and charge limits are unchanged.
+
+For cold application launches, retain two interleaved immutable read streams in the existing buffers. A concurrent read invalidates the secondary extent before overwriting it. The host replay covers 18 alternating 4 KiB faults, error handling, bounds and a nested request. Measure first visible windows separately on the tablet. [Erhai PR 552](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/552) changes a separate Turnip dylib that this bundle does not load.
+
 ## Desktop policy and application launch (V44)
 
 V44 takes the [OnePlus Pad 2 Pro v0.15.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c5dee36fa8637bc6b558168fc0609f5ae8750547) as its main reference. The [release's job list](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/image/disabled-jobs) documents hardware-specific failures. Only the model catalog policy applies here, plus the [development branch's update notification preference](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/f99b98645db8e18ee6d8fb98bd5b01a1d869f067/image/disabled-jobs). Keep the board's security services, watchdog, entropy seeding and activation settings unchanged.

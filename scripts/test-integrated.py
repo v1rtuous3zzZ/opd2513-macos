@@ -12,6 +12,11 @@ cpu = (pkg / 'power/IcelandCpuFreqProbe.cpp').read_text()
 gpu = (pkg / 'adreno840/IcelandGpuPower.cpp').read_text()
 
 
+wifi = (pkg / 'wifi/IcelandWifiNet.cpp').read_text()
+batt = (pkg / 'power/IcelandBatteryProbe.cpp').read_text()
+panel = (pkg / 'power/IcelandBacklight.cpp').read_text()
+
+
 def span(source, first, end):
     pos = source.index(first)
     return source[pos:source.index(end, pos)]
@@ -83,8 +88,7 @@ struct IcelandUfsWindow {
     uint8_t *bounce_=regular,*copySlot_=extra;
     bool copying_=false,online_=true;
     uint64_t capacityBlks_=1024,blockBytes_=512;
-    uint64_t cachedLba_=0;
-    uint32_t cachedSectors_=0;
+''' + span(ufs, '    struct Span {', '    bool online_') + r'''
     struct {bool writable=false;uint64_t offset_bytes=0,size_bytes=512*1024;} spec_;
     IOReturn doAsyncReadWrite(IOMemoryDescriptor*,UInt64,UInt64,IOStorageAttributes*,IOStorageCompletion*);
 };
@@ -124,6 +128,40 @@ static unsigned cpuLevel(unsigned d, unsigned cap, unsigned load, bool bootBoost
 static unsigned bandwidth(unsigned want,bool uiActive,bool lpmOn,unsigned smoothBusy,int lastGpuT,int lastBattT){
 ''' + span(gpu,'        uint32_t minBw = 3u;', '        if (want != cur || bootBwExpired') + r'''
     return minBw;
+}
+using ifnet_t=int;
+enum {NW_STA_IDLE,NW_STA_AUTH,NW_STA_UP};
+struct nw_wifi_status {int state,signal_dbm;};
+int lqm=-1,events=0;
+int ifnet_link_quality(int){return lqm;}
+int ifnet_set_link_quality(int, int q){++events;lqm=q;return 0;}
+uint32_t gSystemAsleep,gDisplayOff,gClamshellDark;
+''' + span(wifi,'void sync_link_quality(', '#endif') + span(
+    batt,'struct BatterySnapshot {','struct IcelandBattmgr {') + span(
+    panel,'extern "C" bool iceland_panel_dark(void) {','extern "C" void iceland_backlight_sleep') + r'''
+void checkServices(){
+    for(int state:{NW_STA_IDLE,NW_STA_AUTH,NW_STA_UP}){
+        for(int signal:{0,-50,-75,-76,-82,-83,-100}){
+            int expected=state!=NW_STA_UP ? -2 : signal<-82 ? 20 : signal<-75 ? 50 : 100;
+            sync_link_quality(1,{state,signal});
+            int count=events;
+            sync_link_quality(1,{state,signal});
+            assert(lqm==expected && events==count);
+        }
+    }
+    sync_link_quality(1,{NW_STA_IDLE,-40});assert(lqm==-2);
+    for(int mask=0;mask<8;++mask){
+        gSystemAsleep=mask&1;gDisplayOff=mask&2;gClamshellDark=mask&4;
+        assert(iceland_panel_dark()==(mask!=0));
+    }
+    gSystemAsleep=gDisplayOff=gClamshellDark=0;assert(!iceland_panel_dark());
+    for(int mask=0;mask<128;++mask)for(int current:{-713,0,158}){
+        BatterySnapshot s{};
+        s.external=mask&1;s.present=mask&2;s.status_known=mask&4;s.external_known=mask&8;
+        s.fully_charged=mask&16;s.charging=mask&32;s.current_ma=current;
+        assert(s.isCharging(mask&64)==((mask&31)==15 && (mask&96)!=0 && current>0));
+    }
+    puts("PASS: Wi-Fi signal thresholds and disconnect, screen power, 384 charge states");
 }
 void checkPower(){
     for(unsigned d=0;d<2;++d) {
@@ -191,11 +229,19 @@ void checkStorage(){
     assert(reads==2);
     failAbove=1;
     read(72,8,false);
-    assert(reads==4 && w.cachedSectors_==1);
+    assert(reads==4 && w.current_.count==1);
     failAbove=28;
     read(1008,8,false);
     read(1016,8,false);
-    assert(w.cachedSectors_==1);
+    assert(w.current_.count==1);
+    const int first=reads;
+    for(int j=0;j<9;j++){read((20+j)*8,8,false);read((70+j)*8,8,false);}
+    assert(reads-first==4);
+    // A nested request overwrites the secondary buffer. Returning its
+    // previous contents after the concurrent copy would corrupt the caller.
+    read(78*8,8,true);
+    read(28*8,8,false);
+    assert(reads-first==6);
     read(1,500,true);
     read(1023,1,false);
     IOMemoryDescriptor b(512);
@@ -205,7 +251,7 @@ void checkStorage(){
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==kIOReturnNotWritable && !writes);
     b.direction=kIODirectionIn;
     failRead=true;
-    assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==0 && c.status==kIOReturnIOError && !c.bytes && w.cachedSectors_==0);
+    assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==0 && c.status==kIOReturnIOError && !c.bytes && w.current_.count==0);
     failRead=false;b.shortCopy=true;
     IOStorageCompletion shortRead;
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&shortRead)==0 && shortRead.status==kIOReturnIOError && !w.copying_);
@@ -226,7 +272,7 @@ void checkHint(){
     gCpuSleepLocked=1;now=200000000;iceland_ufs_read_activity();assert(wakes==1);
 }
 int main(){
-    checkSlots();checkStorage();checkHint();checkPower();
+    checkSlots();checkStorage();checkHint();checkPower();checkServices();
     puts("PASS: 256 direct slot states, concurrent immutable reads, I/O errors and write bounds, input tail and sleep");
 }
 '''
