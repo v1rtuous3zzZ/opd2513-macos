@@ -18,6 +18,14 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## A840 shader cache (V42)
+
+The [Metal job](.github/workflows/metal.yml) builds the OPD2513 arm64e plug-in separately from XNU. It restores the same iceland series, Mesa and NativeMetal compiler as V41. The local [patch](patches/a840-cache.patch) changes cache folder selection and reports folder availability. The compiler tag stays `6a01fead9ae1` because the shader contents and cache format are unchanged.
+
+On macOS 27, asking about a file that does not exist yet can reject a usable app cache. Check the closest existing directory by its canonical path and let the exclusive file probe verify Metal-specific filenames. Existing intermediate directories need no mkdir. File creation still goes through macOS sandbox enforcement. Keep WindowServer's shared directory read-only for clients.
+
+For a host replay run `python3 scripts/test-a840-cache.py work/nm/nm` against the patched sources and `python3 scripts/monitor/test-air-cache.py`. The first test uses real files with a simulated sandbox response. On the tablet, `bash scripts/monitor/air-cache.sh --recent` reads two minutes of existing Metal logs. No applications are launched. The first shader query reports V42 cache availability without file paths. Counters are cumulative per process at query 1 and multiples of 32. A missing checkpoint does not measure a miss. Compare matching processes and query counts before and after a relaunch. The host checks do not establish a speedup on hardware.
+
 ## Login without a physical keyboard
 
 Both desktop packages include `/Library/LaunchAgents/org.unixnu.opd2513.login-keyboard.plist`. It runs once in the LoginWindow session, leaves Switch Control alone and requests the system Accessibility Keyboard if it is off. It uses the [Erhai keyboard agent's](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/userland/osk/erhai-osk.m) UniversalAccessCore API. This private interface depends on the OS build. No keyboard input or login credentials are handled by the agent.
