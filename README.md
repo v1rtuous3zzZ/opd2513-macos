@@ -14,15 +14,23 @@ The storage geometry assumes a specific test layout with a dedicated `unixnu` pa
 
 Start in a clean directory on macOS with Xcode 26, Python 3.13, Git, jq, Homebrew LLVM, lld, unifdef, dtc and mtools. The [workflow](.github/workflows/native.yml) gives the executable steps. It checks the desktop and host logic, restores upstream repositories, compiles the Wi-Fi objects and links native XNU for arm64e.
 
-The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to reserve zero-filled slots for the reference GPU and touch firmware. It uses `--skip-prelink` and exports only the native executable and its build record for one day. These contain no device firmware, Apple kernelcache extensions, personal accounts or volumes. The executable cannot boot a tablet.
+The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to reserve zero-filled slots for the reference GPU and touch firmware. It uses `--skip-prelink` and exports the native executable, its build record and the ad-hoc signed button agent for one day. These contain no device firmware, Apple kernelcache extensions, personal accounts or volumes. The executable cannot boot a tablet.
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
 ## Login without a physical keyboard
 
-Both desktop packages include `/Library/LaunchAgents/org.unixnu.opd2513.login-keyboard.plist`. It runs once in the LoginWindow session, leaves Switch Control alone and requests the system Accessibility Keyboard if it is off. It uses the [Erhai keyboard agent's](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/userland/osk/erhai-osk.m) UniversalAccessCore API. This private interface depends on the OS build. No keyboard input or login credentials are handled by the agent. The two-volume-button shortcut remains available in the driver.
+Both desktop packages include `/Library/LaunchAgents/org.unixnu.opd2513.login-keyboard.plist`. It runs once in the LoginWindow session, leaves Switch Control alone and requests the system Accessibility Keyboard if it is off. It uses the [Erhai keyboard agent's](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/userland/osk/erhai-osk.m) UniversalAccessCore API. This private interface depends on the OS build. No keyboard input or login credentials are handled by the agent.
 
 The file stays on Data across RAM boots. To remove it, omit it from subsequent payloads and remove that one plist as an administrator before the next login window. Existing Aqua desktop preferences are independent.
+
+## Tablet buttons
+
+Use the matching native driver and button agent together. Stage the signed arm64 helper with `python3 scripts/stage-desktop.py developer OUTPUT --button-agent PATH` and include the generated Library files in the local payload. The build steps are in the workflow. The session agent runs in LoginWindow and Aqua and listens to the built-in driver's property notifications. It exits on older kernels without the button property. It does not watch keyboard or touch input.
+
+With `iceland-a11y=1` and platform sleep and button sleep left off, hold Volume Down, then press Volume Up to show the Accessibility Keyboard directly. Release both before the next request. A reversed or simultaneous press does not open it. Hold Power, then press Volume Up to request Control-Command-Q. A short solo power press requests display sleep or wake. System suspend and charging policy remain unchanged. Volume taps take effect on release and a hold starts ordinary volume repeat after 250 ms. A slow chord can therefore change volume before the second button arrives.
+
+The event-driven model and debounce timings follow [ErhaiButtons](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/board/erhai/input/ErhaiButtons). The gestures here are specific to OPD2513. To remove the helper, omit it from future payloads and remove only `/Library/LaunchAgents/org.unixnu.opd2513.buttons.plist` and `/Library/OPD2513/button-agent` before the next session.
 
 ## Monitoring and USB behavior
 

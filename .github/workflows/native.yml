@@ -35,9 +35,18 @@ jobs:
           python3 -B scripts/monitor/test-guard.py
           python3 -B scripts/test-login-keyboard.py
           python3 -B scripts/host/test_android_relay.py
+          include=overlays/UniXNU-iceland/package/power
+          clang++ -std=c++17 -Wall -Wextra -Werror -I"$include" scripts/test-buttons.cpp -o "$RUNNER_TEMP/test-buttons"
+          "$RUNNER_TEMP/test-buttons"
+          clang++ -std=c++17 -Os -arch arm64 -I"$include" scripts/desktop/button-agent.cpp -framework CoreFoundation -framework CoreGraphics -framework IOKit -o "$RUNNER_TEMP/button-agent"
+          codesign -s - -f --identifier org.unixnu.opd2513.buttons "$RUNNER_TEMP/button-agent"
+          codesign --verify --strict "$RUNNER_TEMP/button-agent"
+          "$RUNNER_TEMP/button-agent" --probe
           for profile in full developer; do
-            python3 -B scripts/stage-desktop.py "$profile" "$RUNNER_TEMP/$profile"
+            python3 -B scripts/stage-desktop.py "$profile" "$RUNNER_TEMP/$profile" --button-agent "$RUNNER_TEMP/button-agent"
             bash -n "$RUNNER_TEMP/$profile/Library/OPD2513/profile.sh"
+            plutil -lint "$RUNNER_TEMP/$profile/Library/LaunchAgents/org.unixnu.opd2513.buttons.plist"
+            test -x "$RUNNER_TEMP/$profile/Library/OPD2513/button-agent"
           done
       - name: Prepare the compiler
         run: |
@@ -72,6 +81,7 @@ jobs:
           test -s "$out/kernel.macho"
           jq -e '.prelink_skipped and (.kernelcache_kexts_added == false)' "$out/kernel.json"
           file "$out/kernel.macho"
+          cp "$RUNNER_TEMP/button-agent" "$out/button-agent"
       - name: Export native link only for local prelink
         uses: actions/upload-artifact@v4
         with:
@@ -79,5 +89,6 @@ jobs:
           path: |
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.macho
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.json
+            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/button-agent
           if-no-files-found: error
           retention-days: 1

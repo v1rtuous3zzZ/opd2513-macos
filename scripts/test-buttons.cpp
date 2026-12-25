@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "OpdButtons.h"
+#include <cassert>
+#include <cstdio>
+#include <vector>
+using namespace opd;
+
+struct Probe {
+    Buttons keys;
+    std::vector<uint32_t> events;
+    uint64_t ms = 0;
+    void hold(uint32_t mask, unsigned duration=60) {
+        for (unsigned i=0; i<duration; i+=10, ms+=10)
+            keys.sample(mask,ms,[this](uint32_t e){events.push_back(e);});
+    }
+    void check(std::vector<uint32_t> expected) {
+        hold(0);
+        assert(!keys.active() && events==expected);
+    }
+};
+
+int main(){
+    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(Up); p.check({Keyboard}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up,1800); p.hold(Down); p.hold(Down|Up); p.check({Keyboard}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Keyboard,Keyboard}); }
+    { Probe p; p.hold(Up); p.hold(Up|Down); p.hold(Down); p.hold(Up|Down); p.check({}); }
+    { Probe p; p.hold(Up|Down); p.hold(Down); p.check({}); }
+    { Probe p; p.hold(Down); p.hold(0); p.hold(Up); p.check({Down,0,Up,0}); }
+    { Probe p; p.hold(Down,20); p.check({}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up,20); p.hold(Down); p.check({Down,0}); }
+    { Probe p; p.hold(Down,900); p.hold(Down|Up); p.check({Down,0,Keyboard}); }
+    for (unsigned v : {Up,Down}) {
+        Probe p; p.hold(v); p.check({v,0});
+        Probe q; q.hold(v,1800); q.check({v,0});
+    }
+    { Probe p; p.hold(Power); p.check({Display}); }
+    { Probe p; p.hold(Power,1600); p.check({}); }
+    { Probe p; p.hold(Power); p.hold(Power|Up); p.hold(Up); p.check({Lock}); }
+    { Probe p; p.hold(Power); p.hold(Power|Down); p.check({}); }
+    { Probe p; p.hold(Power|Up|Down); p.hold(Up|Down); p.check({}); }
+    { Probe p; p.hold(Up); p.hold(Up|Power); p.check({}); }
+    std::puts("19 input sequences passed");
+}

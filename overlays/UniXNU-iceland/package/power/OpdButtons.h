@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+#include <stdint.h>
+
+// OPD2513 reports. Only the low three key bits are HID consumer usages.
+// Timing follows ErhaiButtons/Buttons.h and PowerKey.h (SM8750).
+namespace opd {
+enum : uint32_t {
+    Power = 2, Up = 4, Down = 8,
+    Keyboard = 16, Display = 32, Lock = 64,
+    PollMs = 10, DebounceMs = 32, VolumeDelayMs = 250, LongPressMs = 1500
+};
+
+class Buttons {
+    uint32_t candidate = 0, stable = 0, first = 0, sent = 0;
+    uint64_t changed = 0, began = 0;
+    bool consumed = false;
+
+public:
+    bool active() const { return candidate || stable; }
+
+    template<class Send>
+    void sample(uint32_t raw, uint64_t now, Send send) {
+        if (candidate != raw) {
+            candidate = raw;
+            changed = now;
+        }
+        if (candidate != stable && now - changed >= DebounceMs) {
+            const uint32_t prev = stable;
+            stable = candidate;
+            const bool wasHeld = sent != 0;
+            if (sent) { send(0); sent = 0; }
+            if (!stable) {
+                if (!consumed && !wasHeld) {
+                    if (first == Power && changed - began < LongPressMs) send(Display);
+                    if (first == Down || first == Up) { send(first); send(0); }
+                }
+                first = 0;
+                consumed = false;
+                return;
+            }
+            if (!prev) {
+                first = stable;
+                began = changed;
+                // An initial two-key snapshot has no observable order.
+                consumed = first != Power && first != Up && first != Down;
+            } else if (!consumed) {
+                // Latch every overlap, including a reversed or ambiguous chord,
+                // until all keys are up. Never interpret a release as a new press.
+                consumed = true;
+                if (first == Down && prev == Down && stable == (Down | Up)) send(Keyboard);
+                if (first == Power && prev == Power && stable == (Power | Up) &&
+                    changed - began < LongPressMs) send(Lock);
+            }
+        }
+        // Preserve ordinary taps and volume autorepeat. Releasing a held volume
+        // must send only its key-up, even if it was followed by a chord.
+        if (candidate == stable && stable && !sent && !consumed && stable == first &&
+            (first == Up || first == Down) && now - began >= VolumeDelayMs) {
+            sent = first;
+            send(first);
+        }
+    }
+};
+} // namespace opd

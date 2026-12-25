@@ -1,0 +1,47 @@
+--- a/package/power/IcelandButtonsProbe.cpp
++++ b/package/power/IcelandButtonsProbe.cpp
+@@ -13,6 +13,7 @@
+ //
+ // Interrupt-driven on INTID 778 (with automatic fallback to observer polling if IRQ attach is unavailable)
+ // so GICD_ISENABLER keeps INTID 778 armed across platform sleep and power-key wake works cleanly.
++#include "OpdButtons.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IODeviceMemory.h>
+@@ -378,6 +379,11 @@
+     (void)PE_parse_boot_argn("platform-sleep", &platSleep, sizeof platSleep);
+     const bool allowSleep = (btnSleep != 0u) || (platSleep == 1u);
+
++    unsigned gestures = 0;
++    (void)PE_parse_boot_argn("iceland-a11y", &gestures, sizeof gestures);
++    const bool tabletKeys = gestures == 1u && !allowSleep;
++    opd::Buttons keys;
++
+     uint64_t powerHoldDelta = 0, powerHoldUntil = 0;
+     nanoseconds_to_absolutetime(420ULL * NSEC_PER_MSEC, &powerHoldDelta);
+
+@@ -393,7 +399,23 @@
+         }
+
+         bool rawPower = false;
+-        uint32_t mask = sampleButtons(allowSleep, rawPower);
++        uint32_t mask = sampleButtons(allowSleep || tabletKeys, rawPower);
++        if (tabletKeys) {
++            // Consume the physical power bit locally. No system sleep or
++            // dark-charge transition is requested by this display-only mode.
++            uint64_t ns = 0;
++            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++            keys.sample(mask, ns / 1000000ULL, [](uint32_t event) {
++                auto sink = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
++                if (sink) sink(gSinkCtx, event);
++            });
++            if (keys.active()) {
++                IOSleep(opd::PollMs);
++                continue;
++            }
++            mask = 0;
++            rawPower = false;
++        }
+
+         const bool freshPowerPress = rawPower && !lastRawPower;
+         if (rawPower != lastRawPower) {

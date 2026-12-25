@@ -63,6 +63,7 @@ echo "$digest  $aks/KeyStoreStandIn.cpp" | shasum -a 256 -c -
 # Keep the RAM-only build free of the boot_b writer and raw input logs.
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-ram-boot.patch"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-runtime.patch"
+git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-buttons.patch"
 # Use the 26C5035r single-layer scaler without moving the GOP presenter or its ABI.
 geometry="$CHECKOUTS_DIR/UniXNU-iceland/package/dp/NativeLegacyRequest.h"
 curl --fail --silent --show-error --location --retry 3 \
@@ -76,5 +77,6 @@ for kit in UniXNU UniXNU-iceland UniXNU-sm8850-common uefi-iceland; do
 done
 cp -a "$REPO_ROOT/overlays/UniXNU/." "$CHECKOUTS_DIR/UniXNU/"
 cp -a "$REPO_ROOT/overlays/UniXNU-iceland/." "$CHECKOUTS_DIR/UniXNU-iceland/"
+cp "$CHECKOUTS_DIR/UniXNU-iceland/package/power/OpdButtons.h" "$CHECKOUTS_DIR/UniXNU-sheng/drivers/ShengHidInput/"
 cp -a "$REPO_ROOT/overlays/UniXNU-sm8850-common/." "$CHECKOUTS_DIR/UniXNU-sm8850-common/"
 cp -a "$REPO_ROOT/overlays/uefi-iceland/." "$CHECKOUTS_DIR/uefi-iceland/"

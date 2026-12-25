@@ -19,6 +19,9 @@
 !/scripts/**/*.json5
 !/scripts/**/*.js
 !/scripts/**/*.patch
+!/scripts/test-buttons.cpp
+!/scripts/desktop/button-agent.cpp
+!/overlays/UniXNU-iceland/package/power/OpdButtons.h
 !/overlays/**/*.patch
 !/overlays/**/*.cpp
 !/overlays/**/*.py
