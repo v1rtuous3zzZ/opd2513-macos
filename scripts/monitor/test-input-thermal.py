@@ -72,6 +72,15 @@ int main() {
     assert(boosts == 5 && reports == 6);
     poll(1);
     assert(boosts == 6 && reports == 7);
+    // Replacement inside the 7.5 ms movement window is a contact edge.
+    fingers[0].id=3;
+    poll(1);
+    assert(boosts == 7 && reports == 8);
+    poll(2);
+    fingers[0].x+=5;
+    fingers[1].id=4;
+    poll(2);
+    assert(boosts == 9 && reports == 10);
 
     constexpr unsigned ok = 1u << 21;
     raw[0][2] = ok | 751;

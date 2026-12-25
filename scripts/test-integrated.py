@@ -42,10 +42,12 @@ void iceland_ufs_io_lock(){assert(!locked);controller.lock();locked=true;}
 void iceland_ufs_io_unlock(){assert(locked);locked=false;controller.unlock();}
 std::vector<uint8_t> disk(512*1024);
 bool failRead=false;
-int writes=0;
+int writes=0,reads=0;
+unsigned failAbove=28;
 int opd_ufs_unixnu_read(uint64_t lba,unsigned sectors,uint8_t* data){
     assert(locked && sectors && sectors<=28 && (lba+sectors)*4096<=disk.size());
-    if(failRead)return -1;
+    ++reads;
+    if(failRead || sectors>failAbove)return -1;
     memcpy(data,disk.data()+lba*4096,sectors*4096);return 0;
 }
 int opd_ufs_unixnu_write(uint64_t lba,unsigned sectors,const uint8_t* data,int){
@@ -81,7 +83,9 @@ struct IcelandUfsWindow {
     uint8_t *bounce_=regular,*copySlot_=extra;
     bool copying_=false,online_=true;
     uint64_t capacityBlks_=1024,blockBytes_=512;
-    struct {bool writable=false;uint64_t offset_bytes=0;} spec_;
+    uint64_t cachedLba_=0;
+    uint32_t cachedSectors_=0;
+    struct {bool writable=false;uint64_t offset_bytes=0,size_bytes=512*1024;} spec_;
     IOReturn doAsyncReadWrite(IOMemoryDescriptor*,UInt64,UInt64,IOStorageAttributes*,IOStorageCompletion*);
 };
 volatile uint32_t gCpuWorkerReady=1,gCpuSleepLocked=0,gBoostWait=0;
@@ -181,6 +185,17 @@ void checkStorage(){
         assert(c.status==0 && c.bytes==n*512u && !w.copying_);
         assert(!memcmp(b.b.data(),disk.data()+first*512,n*512));
     };
+    for(unsigned i=0;i<=8;++i)read(8*i,8,false);
+    assert(reads==2);
+    read(12,4,false);
+    assert(reads==2);
+    failAbove=1;
+    read(72,8,false);
+    assert(reads==4 && w.cachedSectors_==1);
+    failAbove=28;
+    read(1008,8,false);
+    read(1016,8,false);
+    assert(w.cachedSectors_==1);
     read(1,500,true);
     read(1023,1,false);
     IOMemoryDescriptor b(512);
@@ -190,7 +205,7 @@ void checkStorage(){
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==kIOReturnNotWritable && !writes);
     b.direction=kIODirectionIn;
     failRead=true;
-    assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==0 && c.status==kIOReturnIOError && !c.bytes);
+    assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==0 && c.status==kIOReturnIOError && !c.bytes && w.cachedSectors_==0);
     failRead=false;b.shortCopy=true;
     IOStorageCompletion shortRead;
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&shortRead)==0 && shortRead.status==kIOReturnIOError && !w.copying_);

@@ -30,7 +30,7 @@ def entries(profile):
         raise ValueError(profile)
     source = Path(__file__).resolve().parent / "desktop"
     files = {f"{FOLDER}/{name}": (source / name).read_bytes()
-             for name in ("agents.txt", "appearance.js", "profile.sh")}
+             for name in ("agents.txt", "appearance.js", "profile.sh", "tablet-defaults.sh")}
     agent = {
         "Label": LABEL,
         "ProgramArguments": ["/bin/bash", f"/{FOLDER}/profile.sh", profile, "login"],

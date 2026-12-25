@@ -3,7 +3,7 @@ name: OPD2513 native source checks
 on:
   workflow_dispatch:
   push:
-    branches: [main, v43-integrated]
+    branches: [main, v43-integrated, v44-integrated]
 
 permissions:
   contents: read
@@ -45,6 +45,7 @@ jobs:
           for profile in full developer; do
             python3 -B scripts/stage-desktop.py "$profile" "$RUNNER_TEMP/$profile" --button-agent "$RUNNER_TEMP/button-agent"
             bash -n "$RUNNER_TEMP/$profile/Library/OPD2513/profile.sh"
+            bash -n "$RUNNER_TEMP/$profile/Library/OPD2513/tablet-defaults.sh"
             plutil -lint "$RUNNER_TEMP/$profile/Library/LaunchAgents/org.unixnu.opd2513.buttons.plist"
             test -x "$RUNNER_TEMP/$profile/Library/OPD2513/button-agent"
           done
@@ -69,6 +70,7 @@ jobs:
           ./unixnu fetch
           ./unixnu tree
           python3 -B "$GITHUB_WORKSPACE/scripts/monitor/test-input-thermal.py" ../UniXNU-iceland
+          python3 -B "$GITHUB_WORKSPACE/scripts/test-integrated.py" ../UniXNU-iceland
       - name: Compile Wi-Fi sources
         run: bash scripts/build-wifi.sh "$RUNNER_TEMP"
       - name: Compile and link native XNU and device drivers without firmware or Apple kernelcache

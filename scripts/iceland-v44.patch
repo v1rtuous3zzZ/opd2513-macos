@@ -1,0 +1,202 @@
+diff --git a/package/IcelandUfs.cpp b/package/IcelandUfs.cpp
+index ecaae97..6b20bb7 100644
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -28,6 +28,8 @@ class IcelandUfsWindow : public IOBlockStorageDevice {
+     // works on the next request. The reserve is guarded by the shared UFS lock.
+     uint8_t *copySlot_ = nullptr;
+     bool copying_ = false;
++    uint64_t cachedLba_ = 0;
++    uint32_t cachedSectors_ = 0;
+     bool online_ = false;
+     char product_[64] = {};
+
+@@ -156,6 +158,7 @@ bool IcelandUfsWindow::start(IOService *provider)
+         setProperty("IcelandVolumeUUID", spec_.volume_uuid);
+     }
+
++    cachedSectors_ = 0;
+     online_ = true;
+     registerService();
+     return true;
+@@ -234,9 +237,41 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+         } else {
+             const bool overlap = copySlot_ && !copying_;
+             uint8_t *data = overlap ? copySlot_ : bounce_;
+-            if (opd_ufs_unixnu_read(startLba, secs, data) != 0) {
+-                status = kIOReturnIOError;
+-                break;
++            // Immutable OS/SystemOS/App windows only. Reuse the completed
++            // staging buffer without extra wired pages. Never touch the buffer
++            // while a previous client copies it with the controller lock dropped.
++            const uint64_t delta = startLba - cachedLba_;
++            if (overlap && delta < cachedSectors_ && secs <= cachedSectors_ - delta) {
++                data += delta * kUfsSectorBytes;
++            } else {
++                uint32_t fetch = secs;
++                if (overlap) {
++                    const uint64_t relative = startLba - spec_.offset_bytes / kUfsSectorBytes;
++                    const uint64_t whole = spec_.size_bytes / kUfsSectorBytes;
++                    // After an adjacent read, coalesce small sequential faults.
++                    // Never speculate across the authenticated image boundary.
++                    if (cachedSectors_ && delta == cachedSectors_ && secs < 8u && relative < whole) {
++                        const uint64_t left = whole - relative;
++                        const uint32_t limit = left < 8u ? uint32_t(left) : 8u;
++                        if (limit > fetch) fetch = limit;
++                    }
++                    cachedSectors_ = 0;
++                }
++                int rc = opd_ufs_unixnu_read(startLba, fetch, data);
++                // An error outside the demand range must not fail an otherwise
++                // readable page. Discard all speculative data before retrying.
++                if (rc && fetch > secs) {
++                    fetch = secs;
++                    rc = opd_ufs_unixnu_read(startLba, fetch, data);
++                }
++                if (rc) {
++                    status = kIOReturnIOError;
++                    break;
++                }
++                if (overlap) {
++                    cachedLba_ = startLba;
++                    cachedSectors_ = fetch;
++                }
+             }
+             // The hardware transaction is complete. Other windows, the APFS
+             // store and log flushes can now use the single shared DMA slot.
+diff --git a/package/power/IcelandBatteryProbe.cpp b/package/power/IcelandBatteryProbe.cpp
+index 46a2b16..ca7a824 100644
+--- a/package/power/IcelandBatteryProbe.cpp
++++ b/package/power/IcelandBatteryProbe.cpp
+@@ -1551,7 +1551,7 @@ void batteryWorker(void *arg, wait_result_t) {
+     const uint64_t startMs = nowMs();
+     uint64_t lastHwTelemMs = 0;
+     bool fallbackPublished = false;
+-    uint64_t lastTempQueryMs = 0;
++    uint64_t lastTempQueryMs = 0, publishedBatteryMs = 0;
+     // Read the three physical TSENS banks independently of CPU and GPU DVFS.
+     Win tsens[3] = {};
+     if (c->svc) {
+@@ -1561,26 +1561,6 @@ void batteryWorker(void *arg, wait_result_t) {
+     }
+     for (;;) {
+         const uint64_t now = nowMs();
+-        if (c->svc && (c->livePublished || fallbackPublished) && (now - lastHwTelemMs) >= 500ULL) {
+-            lastHwTelemMs = now;
+-            c->svc->updateHwTelemetry();
+-            OpdThermalSample sample = {};
+-            sample.sampledMs = now;
+-            const unsigned counts[3] = {12, 4, 11};
+-            const char *keys[3] = {"CpuMTempDeciC", "CpuPTempDeciC", "GpuTempDeciC"};
+-            for (unsigned i = 0; i < 3; ++i) {
+-                sampleTsens(tsens[i], counts[i], sample.peak[i], sample.valid[i]);
+-                c->svc->setProperty(keys[i], (unsigned long long)(int64_t)sample.peak[i], 32);
+-            }
+-            if (c->chUp && c->livePublished && c->bm.temperatureMs) {
+-                BatterySnapshot live = {};
+-                bmSnapshot(&c->bm, &live);
+-                sample.batteryMs = c->bm.temperatureMs;
+-                sample.batteryCenti = live.temperature;
+-                sample.batteryValid = live.present && live.charge_known && live.temperature_valid;
+-            }
+-            c->svc->setProperty("OPDThermalSample", (void *)&sample, (unsigned)sizeof(sample));
+-        }
+         if (glinkOk) {
+             if (!c->glink.rx.data &&
+                 qcom_smem_find(&c->smem, &c->part, kItemRx, &offRx, &szRx) == QcomSmemOk &&
+@@ -1669,7 +1649,7 @@ void batteryWorker(void *arg, wait_result_t) {
+                             bmRefresh(&c->bm, 0);
+                             c->lastRefreshMs = now;
+                         } else if (c->svc && c->livePublished && c->bm.cursor == kNoCycle &&
+-                                   now >= c->bm.temperatureMs + 1000 && now >= lastTempQueryMs + 1000) {
++                                   now >= c->bm.temperatureMs + 750 && now >= lastTempQueryMs + 750) {
+                             // Only when idle. Leave the normal 2/15 s property sweep alone.
+                             lastTempQueryMs = now;
+                             c->bm.temperatureOnly = true;
+@@ -1680,6 +1660,34 @@ void batteryWorker(void *arg, wait_result_t) {
+             }
+         }
+
++        // Poll GLINK first. Publish a real battery reply in this iteration
++        // instead of making it wait for another telemetry tick.
++        const uint64_t sampled = nowMs();
++        const bool newBattery = c->chUp && c->livePublished && c->bm.temperatureMs &&
++                                c->bm.temperatureMs != publishedBatteryMs;
++        if (c->svc && (c->livePublished || fallbackPublished) &&
++            (sampled - lastHwTelemMs >= (newBattery ? 125ULL : 500ULL))) {
++            publishedBatteryMs = c->bm.temperatureMs;
++            lastHwTelemMs = sampled;
++            c->svc->updateHwTelemetry();
++            OpdThermalSample sample = {};
++            sample.sampledMs = sampled;
++            const unsigned counts[3] = {12, 4, 11};
++            const char *keys[3] = {"CpuMTempDeciC", "CpuPTempDeciC", "GpuTempDeciC"};
++            for (unsigned i = 0; i < 3; ++i) {
++                sampleTsens(tsens[i], counts[i], sample.peak[i], sample.valid[i]);
++                c->svc->setProperty(keys[i], (unsigned long long)(int64_t)sample.peak[i], 32);
++            }
++            if (c->chUp && c->livePublished && c->bm.temperatureMs) {
++                BatterySnapshot live = {};
++                bmSnapshot(&c->bm, &live);
++                sample.batteryMs = c->bm.temperatureMs;
++                sample.batteryCenti = live.temperature;
++                sample.batteryValid = live.present && live.charge_known && live.temperature_valid;
++            }
++            c->svc->setProperty("OPDThermalSample", (void *)&sample, (unsigned)sizeof(sample));
++        }
++
+         if (mode >= 2u && !c->livePublished && !fallbackPublished && (now - startMs) >= 4000ULL) {
+             BatterySnapshot fb = {};
+             fb.present = 1;
+diff --git a/package/touch/IcelandTouchProbe.cpp b/package/touch/IcelandTouchProbe.cpp
+index 53dbb32..5abbc86 100644
+--- a/package/touch/IcelandTouchProbe.cpp
++++ b/package/touch/IcelandTouchProbe.cpp
+@@ -456,15 +456,22 @@ void touchWorker(void *arg, wait_result_t) {
+                 bool shouldPub = (cnt != prevCount);
+                 if (!shouldPub && cnt > 0u) {
+                     const unsigned ncmp = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+-                    bool moved = (ncmp != lastPubCnt);
+-                    for (unsigned i = 0u; !moved && i < ncmp; ++i) {
++                    bool moved = false;
++                    // A different contact can replace a finger between two
++                    // polls even if the count is unchanged. Never pace an ID edge.
++                    shouldPub = (ncmp != lastPubCnt);
++                    for (unsigned i = 0u; !shouldPub && i < ncmp; ++i) {
++                        if (fingers[i].id != lastPubId[i]) {
++                            shouldPub = true;
++                            break;
++                        }
+                         const uint32_t dx = (fingers[i].x >= lastPubX[i])
+                             ? (uint32_t)(fingers[i].x - lastPubX[i])
+                             : (uint32_t)(lastPubX[i] - fingers[i].x);
+                         const uint32_t dy = (fingers[i].y >= lastPubY[i])
+                             ? (uint32_t)(fingers[i].y - lastPubY[i])
+                             : (uint32_t)(lastPubY[i] - fingers[i].y);
+-                        if (fingers[i].id != lastPubId[i] || dx > 2u || dy > 2u) {
++                        if (dx > 2u || dy > 2u) {
+                             moved = true;
+                         }
+                     }
+@@ -507,6 +514,12 @@ void touchWorker(void *arg, wait_result_t) {
+                 iceland_power_log("iceland-touch: read_coords err=%d (#%u, revoted QUP4)\n", rrc, readErrs);
+             }
+             if (consecErrs == 5u || (consecErrs % 250u) == 0u) {
++                if (prevCount) {
++                    publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
++                    prevCount = lastPubCnt = 0u;
++                    lastPubUs = 0ULL;
++                }
++                iceland_tnoise_reset(&tnoise);
+                 (void)recoverTouch("err-recovery", false);
+             }
+         }
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+index dae01f4..901c7e2 100644
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -16,3 +16,4 @@ iceland-pm-lowpowermode.patch
+ iceland-shutdown-watchdog.patch
+ iceland-panel-writecombine.patch
+ iceland-shader-cache.patch
++iceland-hotpaths.patch
