@@ -90,21 +90,14 @@
  				if (kr != KERN_SUCCESS) {
  					if (panic_on_dyld_issue) {
  						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
---- a/bsd/kern/kern_priv.c
-+++ b/bsd/kern/kern_priv.c
-@@ -82,6 +82,7 @@
- #endif
- 	int error;
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -742,7 +742,7 @@
+  * 2	- unthrottled logging of unexpected unnesting events
+  * 3+	- unthrottled logging of all unnesting events
+  */
+-int shared_region_unnest_logging = 1;
++int shared_region_unnest_logging = 0;
  
-+#if !XNU_TARGET_OS_OSX
- 	/*
- 	 * CoreAnimation creates its render-server work interval as an ordinary user, and
- 	 * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"
-@@ -91,6 +92,7 @@
- 	if (priv == PRIV_WORK_INTERVAL) {
- 		return 0;
- 	}
-+#endif
- 
- 	/*
- 	 * We first evaluate policies that may deny the granting of
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_unnest_logging, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_unnest_logging, 0, "");

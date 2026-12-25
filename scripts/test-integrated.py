@@ -81,17 +81,64 @@ darwin = post_image('darwin26-pipe2-clofork')
 assert 'copyout(' not in darwin and 'F_DUPFD_CLOFORK' in darwin
 assert 'AT_UNIQUE' not in darwin and 'FSOPT_RESOLVE_BENEATH' in darwin
 assert 'NAMEI_RESOLVE_BENEATH' in darwin and 'FP_CLOFORK) ? FD_CLOFORK' in darwin
+pac_raw = (patches / 'macos-pac-blocks-thunks.patch').read_text()
+assert 'IOWorkLoop.cpp' not in pac_raw
+workloop_post = post_image('iceland-arm64e-ptmf-workloop')
+assert (
+    '\t} else if (controlG) {\n'
+    '#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_calls)\n'
+    '\t\t/* Without __builtin_load_member_function_pointer on arm64e ptrauth, OSMemberFunctionCast\n'
+    '\t\t * returns the shared vfpthunk for virtual methods so ptr1 == ptr2 for every subclass.\n'
+    '\t\t * Only treat IOCommandGate as passive; keep all other event sources active on eventChain. */\n'
+    '\t\tif (inEventSource->getMetaClass() == controlG->getMetaClass()) {\n'
+    '\t\t\tresult = false;\n'
+    '\t\t}\n'
+    '#else\n'
+    '\t\tvoid *  ptr1;\n'
+    '\t\tvoid *  ptr2;\n'
+    '\n'
+    '\t\tif (ptr1 == ptr2) {\n'
+    '\t\t\tresult = false;\n'
+    '\t\t}\n'
+    '#endif\n'
+    '\t}\n'
+    '\n'
+    '\treturn result;\n'
+) in workloop_post
 pac = post_image('macos-pac-blocks-thunks')
 assert 'ptrauth_auth_data(raw_vptr' in pac and 'ptrauth_auth_and_resign(*vtentryp' in pac
+assert '0xd503245fu' in pac and '0xd2800011u' in pac
 assert 'if (signedDescriptor)' in pac and 'if (signedIsa)' in pac
 hot = post_image('iceland-hotpaths')
 assert 'UBSAN_MINIMAL_RUNTIME := DEBUG' in hot and 'IOKIT_BASE iotracking' in hot
 assert 'ubsan_minimal' not in next(line for line in hot.splitlines() if 'VM_DEV =' in line)
+reserve_raw = (patches / 'vm-4k-reserve-and-shared-cache.patch').read_text()
+assert 'kern_priv.c' not in reserve_raw
+priv_post = ''.join(line[1:] for line in (unixnu / 'patches/xnu-12377/native-priv-work-interval.patch').read_text().splitlines(True)
+                    if line.startswith((' ', '+')) and not line.startswith('+++'))
+assert priv_post == (
+    '#endif\n'
+    '\tint error;\n'
+    '\n'
+    '\t/*\n'
+    '\t * CoreAnimation creates its render-server work interval as an ordinary user, and\n'
+    '\t * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"\n'
+    '\t * without it. This board loads no Sandbox/AMFI privilege policy that would grant it,\n'
+    '\t * and the policy set that is present denies it, so it is decided before the policies.\n'
+    '\t */\n'
+    '\tif (priv == PRIV_WORK_INTERVAL) {\n'
+    '\t\treturn 0;\n'
+    '\t}\n'
+    '\n'
+    '\t/*\n'
+    '\t * We first evaluate policies that may deny the granting of\n'
+    '\t * privilege unilaterally.\n'
+)
 reserve = post_image('vm-4k-reserve-and-shared-cache')
 assert '((PAGE_SHIFT == 12) ? 512 : 128)' in reserve
 assert 'local_fault = *fault_info;' in reserve and 'buffer, &window_fault' in reserve
 assert 'kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING' in reserve
-assert reserve.index('#if !XNU_TARGET_OS_OSX', reserve.index('int error;')) < reserve.index('priv == PRIV_WORK_INTERVAL')
+assert 'int shared_region_unnest_logging = 0;' in reserve
 
 
 code = r'''
@@ -627,7 +674,51 @@ int capabilities(uint64_t isar0){
 ''' + additions(patches / 'arm64-commpage-crypto-isar0.patch').split('#else\n')[1] + r'''
     return bits;
 }
+using _ptf_t = uintptr_t;
+enum { ptrauth_key_function_pointer=1, ptrauth_key_cxx_vtable_pointer=2 };
+uintptr_t last_vptr_auth = 0;
+const void *ptrauth_strip(const void *p, int){ return p; }
+uintptr_t ptrauth_blend_discriminator(const void *p, uint16_t d){ return (reinterpret_cast<uintptr_t>(p) & 0xffffu) ^ (uintptr_t(d) << 16); }
+const void *ptrauth_auth_data(const void *p, int key, uintptr_t auth){
+    assert(key == ptrauth_key_cxx_vtable_pointer);
+    last_vptr_auth = auth;
+    return p;
+}
+_ptf_t ptrauth_auth_and_resign(_ptf_t v, int k1, uintptr_t auth, int k2, uintptr_t disc){
+    assert(k1 == ptrauth_key_function_pointer && k2 == ptrauth_key_function_pointer && disc == 0x1234u);
+    return v ^ (auth << 32);
+}
+#define ptrauth_function_pointer_type_discriminator(T) 0x1234u
+_ptf_t resolve_vfpthunk(const void *self, _ptf_t pfn){
+''' + span(pac, '\tif (self && pfn)', '#endif\n\treturn pfn;') + r'''
+    return pfn;
+}
+#undef ptrauth_function_pointer_type_discriminator
 void run(){
+    std::vector<_ptf_t> vt(300, 0);
+    vt[0x878 / 8] = 0xdeadbeefULL;
+    vt[0x040 / 8] = 0xcafebabeULL;
+    const void *obj = vt.data();
+    const uint32_t llvm22_thunk[] = {
+        0xd503245fu, 0xf9400010u, 0xaa0003f1u, 0xf2f9b431u, 0xdac11a30u,
+        0xd2810f11u, 0x8b110210u, 0xf9400208u, 0xaa1003e2u, 0xaa0803f0u,
+        0xaa0203f1u, 0xf2f0ca91u, 0xd71f0a11u
+    };
+    const uint32_t llvm18_thunk[] = {
+        0xf9400010u, 0xaa0003f1u, 0xf2f9b431u, 0xdac11a30u, 0xaa1003f1u,
+        0xdac147f1u, 0xeb11021fu, 0x54000040u, 0xd4388e40u, 0x91010211u,
+        0xf9402208u, 0xaa1103f0u, 0xf2f0ca90u, 0xd71f0910u
+    };
+    last_vptr_auth = 0;
+    auto r22 = resolve_vfpthunk(&obj, reinterpret_cast<_ptf_t>(llvm22_thunk));
+    assert(last_vptr_auth == ptrauth_blend_discriminator(&obj, 0xcda1u));
+    assert(r22 == (0xdeadbeefULL ^ (ptrauth_blend_discriminator(&vt[0x878 / 8], 0x8654u) << 32)));
+    last_vptr_auth = 0;
+    auto r18 = resolve_vfpthunk(&obj, reinterpret_cast<_ptf_t>(llvm18_thunk));
+    assert(last_vptr_auth == ptrauth_blend_discriminator(&obj, 0xcda1u));
+    assert(r18 == (0xcafebabeULL ^ (ptrauth_blend_discriminator(&vt[0x040 / 8], 0x8654u) << 32)));
+    const uint32_t plain_fn[] = { 0xd503245fu, 0xd65f03c0u };
+    assert(resolve_vfpthunk(&obj, reinterpret_cast<_ptf_t>(plain_fn)) == reinterpret_cast<_ptf_t>(plain_fn));
     std::vector<Cpu> sm{{0},{0x100},{0x200},{0x300},{0x400},{0x500},{0x10000},{0x10100}};
     parse(sm);
     for(unsigned i=0;i<8;++i){
