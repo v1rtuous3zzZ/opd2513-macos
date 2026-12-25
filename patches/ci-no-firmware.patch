@@ -1,11 +1,13 @@
 --- a/package/build-iceland-adreno840.py
 +++ b/package/build-iceland-adreno840.py
-@@ -251,25 +251,11 @@
+@@ -251,25 +251,14 @@
  
      objects = []
  
 -    # 1. Embed verified OPD2513 gen80200 GPU firmware blobs
-+    # Public native link check only. No device firmware is read or linked.
++    # Empty, sized slots keep the native link layout. No firmware is read on CI.
++    slots = {'iceland_gmu_firmware': 114231, 'iceland_sqe_firmware': 121172,
++             'iceland_aqe_firmware': 25880, 'iceland_zap_firmware': 12088}
      fw_asm = ['\t.section __DATA,__const\n']
 -    for sym, (fname, expected_shas) in EXPECTED_FIRMWARE.items():
 -        fpath = fw_dir / fname
@@ -25,8 +27,9 @@
 -            f'\t.quad {size}\n'
 -        )
 +    for sym in EXPECTED_FIRMWARE:
-+        fw_asm.append(f'.p2align 4\n.globl _{sym}\n_{sym}:\n'
-+                      f'.globl _{sym}_size\n_{sym}_size:\n.quad 0\n')
++        size = slots[sym]
++        fw_asm.append(f'.p2align 4\n.globl _{sym}\n_{sym}:\n.space {size}\n'
++                      f'.p2align 3\n.globl _{sym}_size\n_{sym}_size:\n.quad {size}\n')
      fw_s = objs_dir / 'iceland_gpu_firmware.S'
      fw_o = objs_dir / 'iceland_gpu_firmware.o'
      fw_s.write_text(''.join(fw_asm))
@@ -44,7 +47,7 @@
 -    fw_bin = touch_out / 'nt36536_fw.bin'
 -    fw_data = fw_raw[0x50:]
 -    fw_bin.write_bytes(fw_data)
-+    # Public native link check only. No device firmware is read or linked.
++    # Empty NT36536 firmware slot, without the original 0x50-byte header.
      fw_s = touch_out / 'iceland_touch_fw.S'
 -    fw_s.write_text(
 -        '.section __DATA,__firmware\n'
@@ -58,8 +61,8 @@
 -        f'.long {len(fw_data)}\n'
 -    )
 +    fw_s.write_text('.section __DATA,__firmware\n.p2align 3\n'
-+                    '.globl _iceland_touch_fw\n_iceland_touch_fw:\n'
-+                    '.globl _iceland_touch_fw_size\n_iceland_touch_fw_size:\n.long 0\n')
++                    '.globl _iceland_touch_fw\n_iceland_touch_fw:\n.space 258176\n'
++                    '.p2align 2\n.globl _iceland_touch_fw_size\n_iceland_touch_fw_size:\n.long 258176\n')
      fw_o = touch_out / 'iceland_touch_fw.o'
      assemble(fw_s, fw_o)
  

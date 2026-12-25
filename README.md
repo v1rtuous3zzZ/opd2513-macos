@@ -14,7 +14,7 @@ The storage geometry assumes a specific test layout with a dedicated `unixnu` pa
 
 Start in a clean directory on macOS with Xcode 26, Python 3.13, Git, jq, Homebrew LLVM, lld, unifdef, dtc and mtools. The [workflow](.github/workflows/native.yml) gives the executable steps. It checks the desktop and host logic, restores upstream repositories, compiles the Wi-Fi objects and links native XNU for arm64e.
 
-For the public link check only, [ci-no-firmware.patch](patches/ci-no-firmware.patch) supplies zero-length input symbols for the GPU and touch firmware. The job uses `--skip-prelink`, never adds Apple kernelcache extensions, does not generate any account or volume, and exports no bootable binary. Its output cannot boot a tablet.
+The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to reserve zero-filled slots for the reference GPU and touch firmware. It uses `--skip-prelink` and exports only the native executable and its build record for one day. These contain no device firmware, Apple kernelcache extensions, personal accounts or volumes. The executable cannot boot a tablet.
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 

@@ -338,3 +338,177 @@
                          reason=0;accepted=true;
                          countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                      } else {
+--- a/package/touch/IcelandTouchProbe.cpp
++++ b/package/touch/IcelandTouchProbe.cpp
+@@ -448,7 +448,6 @@
+                 }
+                 cnt = 0u;
+             } else if (cnt > 0u || prevCount > 0u) {
+-                if (cnt > 0u && &iceland_input_boost) iceland_input_boost(260u);
+                 const uint64_t nowUs = touchNowUs();
+                 // Always emit down / up / finger-count transitions immediately (0 ms delay).
+                 // For continuous MOVE frames, deduplicate identical sub-pixel coordinates (<= 0.2 px)
+@@ -474,6 +473,9 @@
+                     }
+                 }
+                 if (shouldPub) {
++                    // Like Erhai, boost for 200 ms on input. A stationary contact
++                    // must not renew the pulse on every 4 ms SPI poll.
++                    if (cnt && &iceland_input_boost) iceland_input_boost(200u);
+                     publishFingers(fingers, cnt, rotMode, flipMask, nullptr, nullptr);
+                     lastPubUs = nowUs;
+                     lastPubCnt = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+--- a/package/power/IcelandBatteryProbe.cpp
++++ b/package/power/IcelandBatteryProbe.cpp
+@@ -235,6 +235,8 @@
+ };
+
+ struct IcelandBattmgr {
++    uint64_t temperatureMs;
++    bool temperatureOnly;
+     int32_t value[BmFields];
+     uint32_t valid;
+     uint32_t charge_known;
+@@ -578,6 +580,17 @@
+
+ void bmAdvance(IcelandBattmgr *b) {
+     b->in_flight = 0;
++    // A temperature-only query must not trigger a new charging or OTG cycle.
++    if (b->temperatureOnly) {
++        b->temperatureOnly = false;
++        b->cursor = kNoCycle;
++        if (b->refresh_wanted) {
++            const bool slow = b->refresh_wanted == 2u;
++            b->refresh_wanted = 0;
++            bmRefresh(b, slow);
++        }
++        return;
++    }
+     b->cursor++;
+     bmSkip(b);
+ }
+@@ -846,11 +859,12 @@
+         b->ignored++;
+         return BmIgnored;
+     }
+-    b->responses++;
++    if (!b->temperatureOnly) b->responses++;
+     if (res) {
+         b->errors++;
+         b->valid &= ~(1u << b->cursor);
+     } else {
++        if (b->cursor == BmTemperature) b->temperatureMs = battNowMs();
+         b->value[b->cursor] = (int32_t)val;
+         b->valid |= (1u << b->cursor);
+         b->charge_known |= (1u << b->cursor) & ((1u << BmStatus) | (1u << BmUsbOnline));
+@@ -947,6 +961,32 @@
+     return w.va != nullptr;
+ }
+ inline uint32_t rd32(const Win &w, uint64_t off) { return *reinterpret_cast<volatile uint32_t *>(w.va + off); }
++// One IORegistry value keeps raw peaks, validity masks and read times together.
++struct OpdThermalSample {
++    uint64_t sampledMs, batteryMs;
++    int32_t peak[3], batteryCenti;
++    uint32_t valid[3], batteryValid;
++};
++static_assert(sizeof(OpdThermalSample) == 48, "OPDThermalSample layout");
++
++void sampleTsens(const Win &w, unsigned count, int32_t &peak, uint32_t &valid) {
++    peak = -2048;
++    valid = 0;
++    if (!w.va) return;
++    for (unsigned i = 0; i < count; ++i) {
++        // Retry invalid reads as in Erhai. Never infer VALID from equal samples.
++        for (unsigned attempt = 0; attempt < 3; ++attempt) {
++            const uint32_t raw = rd32(w, 0xa0u + 4u * i);
++            if (!(raw & (1u << 21))) continue;
++            int32_t t = (int32_t)(raw & 0xfffu);
++            if (t & 0x800) t -= 4096;
++            if (t > peak) peak = t;
++            valid |= 1u << i;
++            break;
++        }
++    }
++}
++
+ inline void wr32(const Win &w, uint64_t off, uint32_t v) {
+     *reinterpret_cast<volatile uint32_t *>(w.va + off) = v;
+     __asm__ volatile("dsb sy" ::: "memory");
+@@ -1204,20 +1244,15 @@
+         auto putU32 = [&](const char *k, uint32_t v) {
+             this->setProperty(k, (unsigned long long)v, 32);
+         };
+-        auto putI32 = [&](const char *k, int32_t v) {
+-            this->setProperty(k, (unsigned long long)(int64_t)v, 32);
+-        };
+         if (&iceland_cpu_telemetry) {
+             uint32_t ct[8] = {};
+             iceland_cpu_telemetry(ct);
+             putU32("CpuMMHz",       ct[0]);
+             putU32("CpuMMaxMHz",    ct[1]);
+             putU32("CpuMUtilPct",   ct[2]);
+-            putI32("CpuMTempDeciC", (int32_t)ct[3]);
+             putU32("CpuPMHz",       ct[4]);
+             putU32("CpuPMaxMHz",    ct[5]);
+             putU32("CpuPUtilPct",   ct[6]);
+-            putI32("CpuPTempDeciC", (int32_t)ct[7]);
+         }
+         if (&iceland_gpu_telemetry) {
+             uint32_t gt[6] = {};
+@@ -1225,7 +1260,6 @@
+             putU32("GpuMHz",       gt[0]);
+             putU32("GpuMaxMHz",    gt[1]);
+             putU32("GpuBusyPct",   gt[2]);
+-            putI32("GpuTempDeciC", (int32_t)gt[3]);
+             putU32("GpuPerfLevel", gt[4]);
+             putU32("GpuBwLevel",   gt[5]);
+         }
+@@ -1517,11 +1551,35 @@
+     const uint64_t startMs = nowMs();
+     uint64_t lastHwTelemMs = 0;
+     bool fallbackPublished = false;
++    uint64_t lastTempQueryMs = 0;
++    // Read the three physical TSENS banks independently of CPU and GPU DVFS.
++    Win tsens[3] = {};
++    if (c->svc) {
++        (void)mapWin(tsens[0], 0x0c22a000ULL, 0x1000);
++        (void)mapWin(tsens[1], 0x0c22c000ULL, 0x1000);
++        (void)mapWin(tsens[2], 0x0c22e000ULL, 0x1000);
++    }
+     for (;;) {
+         const uint64_t now = nowMs();
+         if (c->svc && (c->livePublished || fallbackPublished) && (now - lastHwTelemMs) >= 500ULL) {
+             lastHwTelemMs = now;
+             c->svc->updateHwTelemetry();
++            OpdThermalSample sample = {};
++            sample.sampledMs = now;
++            const unsigned counts[3] = {12, 4, 11};
++            const char *keys[3] = {"CpuMTempDeciC", "CpuPTempDeciC", "GpuTempDeciC"};
++            for (unsigned i = 0; i < 3; ++i) {
++                sampleTsens(tsens[i], counts[i], sample.peak[i], sample.valid[i]);
++                c->svc->setProperty(keys[i], (unsigned long long)(int64_t)sample.peak[i], 32);
++            }
++            if (c->chUp && c->livePublished && c->bm.temperatureMs) {
++                BatterySnapshot live = {};
++                bmSnapshot(&c->bm, &live);
++                sample.batteryMs = c->bm.temperatureMs;
++                sample.batteryCenti = live.temperature;
++                sample.batteryValid = live.present && live.charge_known && live.temperature_valid;
++            }
++            c->svc->setProperty("OPDThermalSample", (void *)&sample, (unsigned)sizeof(sample));
+         }
+         if (glinkOk) {
+             if (!c->glink.rx.data &&
+@@ -1610,6 +1668,12 @@
+                         if ((now - c->lastRefreshMs) >= pollMs) {
+                             bmRefresh(&c->bm, 0);
+                             c->lastRefreshMs = now;
++                        } else if (c->svc && c->livePublished && c->bm.cursor == kNoCycle &&
++                                   now >= c->bm.temperatureMs + 1000 && now >= lastTempQueryMs + 1000) {
++                            // Only when idle. Leave the normal 2/15 s property sweep alone.
++                            lastTempQueryMs = now;
++                            c->bm.temperatureOnly = true;
++                            c->bm.cursor = BmTemperature;
+                         }
+                     }
+                 }

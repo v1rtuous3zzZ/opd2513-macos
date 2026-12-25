@@ -57,6 +57,7 @@ jobs:
           ./unixnu defconfig iceland_macos_defconfig -D ../UniXNU-iceland
           ./unixnu fetch
           ./unixnu tree
+          python3 -B "$GITHUB_WORKSPACE/scripts/monitor/test-input-thermal.py" ../UniXNU-iceland
       - name: Compile Wi-Fi sources
         run: bash scripts/build-wifi.sh "$RUNNER_TEMP"
       - name: Compile and link native XNU and device drivers without firmware or Apple kernelcache
@@ -69,3 +70,12 @@ jobs:
           test -s "$out/kernel.macho"
           jq -e '.prelink_skipped and (.kernelcache_kexts_added == false)' "$out/kernel.json"
           file "$out/kernel.macho"
+      - name: Export native link only for local prelink
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-native-no-firmware
+          path: |
+            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.macho
+            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.json
+          if-no-files-found: error
+          retention-days: 1
