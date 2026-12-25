@@ -18,6 +18,18 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## Integrated board changes (V43)
+
+Apply the [board delta](scripts/iceland-v43.patch) on top of V42. The kernel job builds these changes together. Keep the same V42 A840 plug-in, CPU ceiling, thermal monitoring, 144 Hz display configuration and boot layout.
+
+* Immutable UFS windows can return data to IOKit while the next read uses the existing controller slot. The driver reserves a separate buffer only on read-only windows. Controller operations, writes, flushes and the writable volume retain their serialization. This is software overlap, with no expansion of the DMA window.
+* The display driver now searches all eligible mappings for an empty slot or the least recently used surface. It keeps shown, pending, staged and screenshot-pinned slots untouched. Boot flags are read once, and disabled trace recording incurs no extra fence query. Existing GPU completion checks remain active.
+* A short read after touch can request a modest M-cluster floor under the current limits. Boot no longer forces both clusters to the boot ceiling for 25 seconds. Low Power Mode also caps the boot interval. GPU compositing keeps its floor for 96 ms after a burst, with independent input, pending-work and thermal rules.
+
+The design draws on [Erhai I/O wait handling](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/475653fff3f05d32dcf4785e2523919161131dea), [Baldur read concurrency](https://github.com/juniorWee/y700-gen5-macos/blob/13738e0afb5dd783fb7d0486d09628dc616ad9c5/docs/baldur-storage.md), [Baldur load policy](https://github.com/juniorWee/y700-gen5-macos/blob/13738e0afb5dd783fb7d0486d09628dc616ad9c5/src/UniXNU-baldur/package/BaldurPower/LoadPolicy.h) and [iceland display timing](https://github.com/mzakamin-hub/UniXNU-iceland/blob/334d32b4c5a6309c7aceeff61e0f8679e1160a24/drivers/xnu/iokit/Native/GopFramebuffer/NativeLegacyDisplay.cpp).
+
+Run `python3 -B scripts/test-integrated.py /path/to/patched/UniXNU-iceland` with a C++17 compiler. It exercises actual driver sections with a simulated disk and calls the read path concurrently. Recheck sensors and the application workload on hardware before drawing performance conclusions.
+
 ## A840 shader cache (V42)
 
 The [Metal job](.github/workflows/metal.yml) builds the OPD2513 arm64e plug-in separately from XNU. It restores the same iceland series, Mesa and NativeMetal compiler as V41. The local [patch](patches/a840-cache.patch) changes cache folder selection and reports folder availability. The compiler tag stays `6a01fead9ae1` because the shader contents and cache format are unchanged.
