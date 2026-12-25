@@ -1,5 +1,6 @@
 """Host replay of the integrated board paths. Pass a patched iceland checkout."""
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -23,12 +24,36 @@ def span(source, first, end):
     return source[pos:source.index(end, pos)]
 
 
+unixnu = pkg.resolve().parents[1] / 'UniXNU'
+patches = pkg.parent / 'patches/xnu-12377'
+profile = unixnu / 'profiles/os/macos-27.3-26C5035r/patches/xnu-12377'
+
+
+def additions(path):
+    return ''.join(line[1:] for line in path.read_text().splitlines(True)
+                   if line.startswith('+') and not line.startswith('+++'))
+
+
+identity = additions(patches / 'iceland-platform-identity.patch')
+gate_patch = (patches / 'iceland-sleep-ready.patch').read_text()
+gate = span(gate_patch, '// Board registration', '@@').replace('\n+', '\n')
+matcher = additions(profile / 'macos-vmm-present-proc-filter.patch')
+assert sleep.index('iceland_wifi_net_sleep(true)') < sleep.index('iceland_cpufreq_sleep(true)')
+assert 'iceland_wifi_net_sleep(false)' in sleep
+assert 'iceland_sleep_stats[0] = 2;\n    __atomic_store_n(&iceland_platform_sleep_ready' in sleep
+assert 'setProperty(kIOPlatformSerialNumberKey, serial)' in identity
+assert 'setProperty("IOMACAddress", address, sizeof(address))' in (pkg / 'ShengEthernet.cpp').read_text()
+assert 'mac-address-wifi0' in (pkg / 'wifi/IcelandWifiAddress.h').read_text()
+assert 'nw_wifi_m3_request' not in wifi
+
+
 code = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <functional>
+#include <string>
 #include <vector>
 #include <algorithm>
 #include <thread>
@@ -140,7 +165,142 @@ uint32_t gSystemAsleep,gDisplayOff,gClamshellDark;
 ''' + span(wifi,'void sync_link_quality(', '#endif') + span(
     batt,'struct BatterySnapshot {','struct IcelandBattmgr {') + span(
     panel,'extern "C" bool iceland_panel_dark(void) {','extern "C" void iceland_backlight_sleep') + r'''
+namespace radioTest {
+bool gPower=true, gSleepRadioOff=false, gLinkSuppressed=false;
+constexpr int NW_STA_OFF=9, kEvPowerChanged=1;
+int gAir, delay, waited, wakes;
+uint32_t cycleEnabled=1;
+void PE_parse_boot_argn(const char*,uint32_t *v,size_t){*v=cycleEnabled;}
+std::vector<int> steps;
+void disconnect_user(){assert(gPower);gLinkSuppressed=true;steps.push_back(1);}
+void nw_wifi_power(int enabled){steps.push_back(enabled ? 4 : 2);}
+void sheng_wifi_wake(){++wakes;}
+void IOSleep(int ms){assert(ms==10);waited+=ms;assert(waited<=2000);}
+void nw_wifi_status_get(nw_wifi_status *st){st->state=waited>=delay ? NW_STA_OFF : NW_STA_IDLE;}
+void log(int,const char*){assert(waited==2000);}
+void refresh(){assert(gAir==0);steps.push_back(3);}
+void (*iceland_wifi_runtime_wake)()=refresh;
+void post_event(int event,void*,int){assert(event==kEvPowerChanged && !gLinkSuppressed);steps.push_back(5);}
+void post_driver_available(bool ready){assert(ready);steps.push_back(6);}
+''' + wifi[wifi.index('extern "C" void iceland_wifi_net_sleep(bool asleep) {'):] + r'''
+void run(){
+    for(int ms:{0,30,2000,2010}){
+        delay=ms;waited=wakes=0;gAir=7;steps.clear();
+        iceland_wifi_net_sleep(true);iceland_wifi_net_sleep(true);
+        assert(gPower && gSleepRadioOff && gLinkSuppressed);
+        assert(waited==std::min(ms,2000) && wakes==1+waited/10);
+        iceland_wifi_net_sleep(false);
+        assert(!gSleepRadioOff && !gLinkSuppressed && gPower && wakes==2+waited/10);
+        assert(steps==std::vector<int>({1,2,3,4,5,6}));
+    }
+    steps.clear();cycleEnabled=0;
+    iceland_wifi_net_sleep(true);iceland_wifi_net_sleep(false);
+    assert(steps==std::vector<int>({3}));
+    cycleEnabled=1;
+    steps.clear();gPower=false;
+    iceland_wifi_net_sleep(true);iceland_wifi_net_sleep(false);
+    assert(steps==std::vector<int>({3}));
+    steps.clear();gPower=true;delay=waited=0;
+    iceland_wifi_net_sleep(true);gPower=false;iceland_wifi_net_sleep(false);
+    assert(!gSleepRadioOff && steps==std::vector<int>({1,2,3}));
+    puts("PASS: radio close, timeout, MSI before reopen, power events and user OFF");
+}
+}
+namespace identityTest {
+const char *kIOPlatformSerialNumberKey="IOPlatformSerialNumber";
+int gIODTPlane;
+struct Object { virtual ~Object()=default; };
+struct OSData:Object {
+    std::vector<unsigned char> bytes;
+    unsigned getLength(){return bytes.size();}
+    const void *getBytesNoCopy(){return bytes.data();}
+};
+struct OSString:Object {
+    std::string text;
+    unsigned getLength(){return text.size();}
+    static OSString *withCString(const char *s){auto *v=new OSString;v->text=s;return v;}
+    void release(){delete this;}
+};
+struct IORegistryEntry {
+    OSData raw,chip,hpr,version;
+    OSString serial;
+    static IORegistryEntry *fromPath(const char*,int);
+    void release(){}
+    Object *getProperty(const char *key){
+        if(!strcmp(key,kIOPlatformSerialNumberKey))return serial.text.empty()?nullptr:&serial;
+        if(!strcmp(key,"serial-number"))return &raw;
+        if(!strcmp(key,"unique-chip-id"))return &chip;
+        auto *v=!strcmp(key,"insecure_hpr")?&hpr:&version;
+        return v->bytes.empty()?nullptr:v;
+    }
+    void setProperty(const char *key,void *ptr,unsigned len){
+        auto &v=!strcmp(key,"insecure_hpr")?hpr:version;
+        auto *p=static_cast<unsigned char*>(ptr);
+        v.bytes.assign(p,p+len);
+    }
+    void setProperty(const char *key,OSString *v){
+        assert(!strcmp(key,kIOPlatformSerialNumberKey));serial.text=v->text;
+    }
+} defaults,chosen;
+IORegistryEntry *IORegistryEntry::fromPath(const char *path,int){
+    assert(!strcmp(path,"/defaults") || !strcmp(path,"/chosen"));
+    return !strcmp(path,"/defaults")?&defaults:&chosen;
+}
+#define OSDynamicCast(T,v) dynamic_cast<T*>(v)
+''' + span(identity, 'static void\nicelandSerial', '\t\tOSData *data = OSDynamicCast(OSData, getProvider()') + span(
+    matcher, 'static bool\nnative_vmm_present_hidden_in_list', '\tif (vmm_present') + r'''
+void run(){
+''' + identity[identity.index('const char *active_list ='):] + r'''
+    for(auto name:{"adid","fairplayd","fairplayd.A2","fairplaydeviceidentityd","akd","accountsd",
+                   "appleaccountd","apsd","cloudd","amsaccountsd","amsengagementd","AppStore",
+                   "ndoagent","commerce","storedownloadd","ManagedClient"})
+        assert(native_vmm_present_hidden_in_list(active_list,name));
+    for(auto name:{"WindowServer","Sandbox","AMFI","watchdogd","ak","adid2","fairplayd.A",""})
+        assert(!native_vmm_present_hidden_in_list(active_list,name));
+    for(auto opt:{"0","none",""}) assert(!native_vmm_present_hidden_in_list(opt,"adid"));
+    IORegistryEntry root;
+    icelandPublishIdentity(&root);
+    assert(defaults.hpr.bytes==std::vector<unsigned char>({1,0,0,0}));
+    assert(defaults.version.bytes==std::vector<unsigned char>({2,0,0,0}));
+    assert(root.serial.text.size()==12);
+    defaults.version.bytes[0]=9;
+    root.raw.bytes={'A','B','C'};
+    root.serial.text="SUPPLIED";
+    icelandPublishIdentity(&root);
+    assert(root.serial.text=="SUPPLIED" && defaults.version.bytes[0]==9);
+    root.serial.text.clear();
+    icelandPublishIdentity(&root);
+    assert(root.serial.text=="ABC");
+    root.raw.bytes={0};
+    char serial[13],again[13],last[13]={};
+    for(uint64_t chip:{0ULL,1ULL,0x1234567890abcdefULL,~0ULL}){
+        icelandSerial(chip,serial);icelandSerial(chip,again);
+        chosen.chip.bytes.resize(8);
+        memcpy(chosen.chip.bytes.data(),&chip,8);
+        root.serial.text.clear();
+        icelandPublishIdentity(&root);
+        assert(root.serial.text==serial);
+        assert(strlen(serial)==12 && !strcmp(serial,again) && strcmp(last,serial));
+        assert(strspn(serial,"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==12);
+        memcpy(last,serial,sizeof last);
+    }
+    puts("PASS: VMM exact process names, opt-out and deterministic platform serial");
+}
+}
 namespace suspendTest {
+volatile uint32_t iceland_platform_sleep_ready;
+bool arm64_platform_sleep_hook_present;
+int platformSleepArg;
+bool PE_parse_boot_argn(const char*,uint32_t *out,size_t){*out=platformSleepArg;return true;}
+bool allowed(){
+    void *arm64_platform_sleep_hook=arm64_platform_sleep_hook_present ? &platformSleepArg : nullptr;
+    int err=0,kPMConfigPreventSystemSleep=1,gSleepDisabledFlag=1;
+    do {
+''' + gate + r'''
+        }
+    } while(false);
+    return !err && !gSleepDisabledFlag;
+}
 int flags,tries,registered,removed,iceland_sleep_stats[8];
 int gBoard,sleepWakeInterest,capabilityChange;
 void IOSleep(int ms){assert(ms==250);++tries;}
@@ -161,7 +321,12 @@ void prepare(){
 void run(){
     for(flags=0;flags<32;++flags){
         tries=registered=removed=iceland_sleep_stats[0]=0;
+        iceland_platform_sleep_ready=0;
         prepare();
+        for(int mask=0;mask<4;++mask){
+            arm64_platform_sleep_hook_present=mask&1;platformSleepArg=mask>>1;
+            assert(allowed()==(flags==31 && mask==3));
+        }
         assert(tries==((flags&3)==3 ? 2 : 240));
         assert(registered==((flags&15)==15));
         assert((iceland_sleep_stats[0]==2)==(flags==31));
@@ -303,7 +468,7 @@ void checkHint(){
     gCpuSleepLocked=1;now=200000000;iceland_ufs_read_activity();assert(wakes==1);
 }
 int main(){
-    checkSlots();checkStorage();checkHint();checkPower();checkServices();suspendTest::run();
+    checkSlots();checkStorage();checkHint();checkPower();checkServices();suspendTest::run();radioTest::run();identityTest::run();
     puts("PASS: 256 direct slot states, concurrent immutable reads, I/O errors and write bounds, input tail and sleep");
 }
 '''
@@ -312,3 +477,111 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([os.getenv('CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror','-O2','-pthread',
                     '-x','c++','-','-o',out],input=code,text=True,check=True)
     subprocess.run([out],timeout=12,check=True)
+
+
+# Reuse the pinned IOKit doubles and the real NativeAES provider. On Linux
+# supply the same CBC primitive via OpenSSL, leaving mode handling in the driver.
+suite = runpy.run_path(str(unixnu / 'tests/macos/test_software_aes_selectors.py'))
+headers = suite['HARNESS_HEADERS']
+headers['pexpert/pexpert.h'] = 'inline bool PE_parse_boot_argn(const char*,void*,size_t){return false;}'
+main = suite['HARNESS_MAIN']
+libs = []
+if sys.platform.startswith('linux'):
+    headers['libkern/crypto/sha2.h'] = '#include <openssl/sha.h>\n'
+    main = main.replace(span(main, '#include <CommonCrypto/', '#include <cassert>'), r'''
+#include <openssl/aes.h>
+#include <openssl/sha.h>
+#include <cstring>
+using CC_SHA256_CTX = SHA256_CTX;
+#define CC_SHA256_Init SHA256_Init
+#define CC_SHA256_Update SHA256_Update
+#define CC_SHA256_Final SHA256_Final
+using CCCryptorStatus = int;
+constexpr int kCCEncrypt=0, kCCDecrypt=1, kCCAlgorithmAES=0, kCCSuccess=0;
+int CCCrypt(int op,int,int,const void *key,size_t len,const void *iv,
+            const void *in,size_t bytes,void *out,size_t capacity,size_t *moved) {
+    if (bytes > capacity || bytes % 16) return -1;
+    AES_KEY ctx;
+    unsigned char chain[16];
+    memcpy(chain,iv,16);
+    auto setup = op == kCCEncrypt ? AES_set_encrypt_key : AES_set_decrypt_key;
+    if (setup(static_cast<const unsigned char *>(key),len*8,&ctx)) return -1;
+    AES_cbc_encrypt(static_cast<const unsigned char *>(in), static_cast<unsigned char *>(out),
+                    bytes,&ctx,chain,op == kCCEncrypt ? AES_ENCRYPT : AES_DECRYPT);
+    *moved=bytes;
+    return 0;
+}
+''')
+    main = main.replace(span(main, 'static_assert(sizeof(CC_SHA256_CTX)', 'static void setChipU64'), '')
+    libs = ['-lcrypto']
+
+kat = r'''
+  // NIST SP 800-38A F.1 and F.5, including a carry across the counter's low byte.
+  IOAESKeyData raw = {128, {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+                            0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c}, 0};
+  unsigned char msg[] = {0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+                         0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51};
+  const unsigned char ecb[] = {0x3a,0xd7,0x7b,0xb4,0x0d,0x7a,0x36,0x60,0xa8,0x9e,0xca,0xf3,0x24,0x66,0xef,0x97,
+                               0xf5,0xd3,0xd5,0x85,0x03,0xb9,0x69,0x9d,0xe7,0x85,0x89,0x5a,0x96,0xfd,0xba,0xaf};
+  const unsigned char ctr[] = {0x87,0x4d,0x61,0x91,0xb6,0x20,0xe3,0x26,0x1b,0xef,0x68,0x64,0x99,0x0d,0xb6,0xce,
+                               0x98,0x06,0xf6,0x6b,0x79,0x70,0xfd,0xff,0x86,0x17,0x18,0x7b,0xb9,0xff,0xfd,0xff};
+  IOAESIV counter{};
+  for(unsigned i=0;i<16;i++) counter.bytes[i]=0xf0+i;
+  unsigned char out[32], back[32];
+  auto run = [&](unsigned op,void *in,void *dest,IOAESIV *v,IOAESKeyData *k){
+    return provider->performAES(in,dest,kernel_task,sizeof msg,v,static_cast<IOAESOperation>(op),k,nullptr,nullptr);
+  };
+  assert(!run(2,msg,out,nullptr,&raw) && !memcmp(out,ecb,32));
+  assert(!run(3,out,back,nullptr,&raw) && !memcmp(back,msg,32));
+  assert(!run(0,msg,out,nullptr,&raw) && !memcmp(out,ecb,16));
+  assert(!run(1,out,back,nullptr,&raw) && !memcmp(back,msg,32));
+  iv=counter;
+  assert(!run(4,msg,out,&iv,&raw) && !memcmp(out,ctr,32));
+  assert(iv.bytes[14]==0xff && iv.bytes[15]==1);
+  iv=counter;
+  assert(!run(5,out,back,&iv,&raw) && !memcmp(back,msg,32));
+  assert(!run(4,msg,out,nullptr,&raw));
+  iv={};
+  assert(!run(4,msg,back,&iv,&raw) && !memcmp(out,back,32));
+  assert(run(6,msg,out,nullptr,&raw)==kIOReturnUnsupported);
+  for(unsigned bits:{128u,256u}){
+    raw.bits=bits;
+    raw.selector=0x89c;
+    setChipU64(0);
+    assert(!provider->isKeySupported(raw.selector));
+    assert(run(2,msg,out,nullptr,&raw)==kIOReturnUnsupported);
+    setChipU64(kChip);
+    assert(provider->isKeySupported(raw.selector) && !run(2,msg,out,nullptr,&raw));
+    assert(!run(3,out,back,nullptr,&raw) && !memcmp(msg,back,32));
+    raw.selector=0x89d;
+    assert(provider->isKeySupported(raw.selector) && !run(2,msg,back,nullptr,&raw));
+    assert(memcmp(out,back,32));
+    for(unsigned extra:{0x835u,0x839u,0x89bu,0x8a0u,0x8a3u}){
+      unsigned char eout[32], eback[32];
+      raw.selector=extra;
+      assert(provider->isKeySupported(extra) && !run(2,msg,eout,nullptr,&raw));
+      assert(memcmp(eout,out,32) && memcmp(eout,back,32));
+      assert(!run(3,eout,eback,nullptr,&raw) && !memcmp(msg,eback,32));
+    }
+    for(unsigned denied:{2000u,2001u,0x8a1u,1001u}){
+      raw.selector=denied;
+      assert(!provider->isKeySupported(denied) && run(2,msg,out,nullptr,&raw)==kIOReturnUnsupported);
+    }
+  }
+  extendedModes=0;
+  assert(!provider->isKeySupported(0x89c) && provider->getSupportedOptions()==1);
+  assert(run(2,msg,out,nullptr,&raw)==kIOReturnBadArgument);
+  puts("PASS: SoftwareAES ECB/CTR vectors, nullable IV and 0x89c/0x89d separation");
+'''
+main = main.replace('  provider->release();', kat + '  provider->release();')
+with tempfile.TemporaryDirectory() as tmp:
+    for name, content in headers.items():
+        path = Path(tmp) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    out = Path(tmp) / 'aes'
+    subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-DNATIVE_AES_DARWIN26=1',
+                    '-Wno-deprecated-declarations', '-Wno-unknown-pragmas', '-I', tmp,
+                    '-I', suite['AES_DIR'], '-x', 'c++', '-', '-o', out, *libs],
+                   input=main, text=True, check=True)
+    subprocess.run([out], timeout=12, check=True)

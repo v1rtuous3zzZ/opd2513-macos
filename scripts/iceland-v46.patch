@@ -1,0 +1,257 @@
+--- a/board.toml
++++ b/board.toml
+@@ -101,6 +101,8 @@
+ "product-soc-name" = "Qualcomm Snapdragon 8 Elite Gen 5"
+ 
+ [adt.defaults.u32]
++insecure_hpr = 1
++"fp-identity-scrambler-version" = 2
+ sleep-disabled = 1
+ vmm-present = 1
+ # No Apple effaceable storage on SM8850P. Only unencrypted APFS is supported.
+--- a/package/power/IcelandSleep.cpp
++++ b/package/power/IcelandSleep.cpp
+@@ -58,6 +58,7 @@
+ void iceland_backlight_clamshell_dark(bool dark) __attribute__((weak_import));
+ void iceland_audio_sleep(void) __attribute__((weak_import));
+ void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
++extern volatile uint32_t iceland_platform_sleep_ready;
+ void iceland_wifi_net_sleep(bool asleep) __attribute__((weak_import));
+ void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
+ void iceland_cpufreq_sleep(bool entering) __attribute__((weak_import));
+@@ -225,6 +226,7 @@
+         if (iceland_battmgr_prepare_sleep_fastcharge) iceland_battmgr_prepare_sleep_fastcharge();
+         if (iceland_touch_sleep) iceland_touch_sleep(true);
+         if (iceland_audio_sleep) iceland_audio_sleep();
++        if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(true);
+         if (iceland_cpufreq_sleep) iceland_cpufreq_sleep(true);
+         break;
+     }
+@@ -327,6 +329,7 @@
+     }
+ 
+     iceland_sleep_stats[0] = 2;
++    __atomic_store_n(&iceland_platform_sleep_ready, 1u, __ATOMIC_RELEASE);
+     iceland_power_log("[sleep] READY: wake_intid=%u tlmm_mask=%u power_irq=%s\n",
+                       kPowerIntid, gTlmmPass ? 1u : 0u,
+                       (iceland_buttons_irq_ready && iceland_buttons_irq_ready()) ? "ready" : "pending");
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -163,6 +163,7 @@
+ lck_grp_t *gGrp;
+ lck_mtx_t *gLock;
+ bool gPower = true;
++static bool gSleepRadioOff = false;
+ bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
+ bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
+ bool gKeyed;   // the last join used a passphrase
+@@ -240,7 +241,7 @@
+ void disconnect_user() {
+   // The unattended test join (wifi-aj=2) keeps its network: the wireless daemon, which did not make this association, asks to
+   // leave it within seconds (run108: joined three times, "link lost: reason 3" four times, no address).
+-  if (gKeepJoin) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
++  if (gKeepJoin && !gSleepRadioOff) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
+   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+   gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed;
+   nw_wifi_disconnect();
+@@ -711,6 +712,7 @@
+   if (set) {
+     switch (type) {
+     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
++      if (gSleepRadioOff) { gPower = in[2] != 0; return 0; }
+       static bool gSawPowerOn = false;
+       static bool gBootGuardUsed = false;
+       const uint64_t nowMs = continuous_ms();
+@@ -734,7 +736,7 @@
+       post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower);
+       return 0; }
+     case kScanReq: case kScanReqMultiple: {
+-      if (!gPower) return ENETDOWN;
++      if (!gPower || gSleepRadioOff) return ENETDOWN;
+       if (gLinkSuppressed) {
+         nw_wifi_status current; nw_wifi_status_get(&current);
+         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
+@@ -793,7 +795,7 @@
+                             (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
+       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
+-      if (!gPower) return ENETDOWN;
++      if (!gPower || gSleepRadioOff) return ENETDOWN;
+       // Consult the physical snapshot too: a just-requested disconnect may not
+       // have drained yet, even though getters already report the link as down.
+       nw_wifi_status current; nw_wifi_status_get(&current);
+@@ -802,7 +804,7 @@
+         // Each explicit request must obtain its own authorization result.
+         log(6, "wifi-net: switching network: draining state %u", current.state);
+         int error = drain_disconnect(); if (error) return error;
+-        if (!gPower) return ENETDOWN;
++        if (!gPower || gSleepRadioOff) return ENETDOWN;
+       }
+       char pass[65]; memset(pass, 0, sizeof pass);
+       unsigned keyLength = 0;
+@@ -1287,13 +1289,37 @@
+ #endif
+ }
+ 
+-// Upstream UniXNU-sheng PCIe Ath12kWifi keeps the station vdev/peer intact across s2idle
+-// (calling nw_wifi_power(false) right before CPU quiesce races vdev/peer teardown and
+-// leaves WCN7860 dp_tx completing with peer_id 0). On wake, refresh PCIe0 MSI delivery
+-// and clear the scan-policy throttle so Ath12kWifi resumes seamlessly.
++// Preserve airportd's requested power state while the worker closes the old vdev.
+ extern "C" void iceland_wifi_net_sleep(bool asleep) {
+-  if (asleep) return;
+-  if (!gPower) return;
++  if (asleep) {
++    uint32_t cycle = 1;
++    PE_parse_boot_argn("wifi-sleep-radio", &cycle, sizeof cycle);
++    if (!cycle || !gPower || gSleepRadioOff) return;
++    gSleepRadioOff = true;
++    disconnect_user();
++    nw_wifi_power(0);
++    sheng_wifi_wake();
++    for (unsigned waited = 0; ; waited += 10) {
++      nw_wifi_status st{};
++      nw_wifi_status_get(&st);
++      if (st.state == NW_STA_OFF) break;
++      if (waited == 2000) {
++        log(4, "wifi-net: radio close timeout");
++        break;
++      }
++      sheng_wifi_wake();
++      IOSleep(10);
++    }
++    return;
++  }
+   gAir = {};
+   if (iceland_wifi_runtime_wake) iceland_wifi_runtime_wake();
+-}
++  if (!gSleepRadioOff) return;
++  gSleepRadioOff = false;
++  if (!gPower) return;
++  nw_wifi_power(1);
++  gLinkSuppressed = false;
++  sheng_wifi_wake();
++  post_event(kEvPowerChanged, nullptr, 0);
++  post_driver_available(true);
++}
+--- a/package/ShengEthernet.cpp
++++ b/package/ShengEthernet.cpp
+@@ -53,24 +53,7 @@
+ #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
+ #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
+ 
+-namespace {
+-
+-// The WiFi radio's address, as WifiProbe.cpp's boardMac makes it: FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
+-bool radioAddress(uint8_t m[6]) {
+-    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+-    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+-    uint64_t seed = 0;
+-    if (id && id->getLength() >= sizeof seed) memcpy(&seed, id->getBytesNoCopy(), sizeof seed);
+-    OSSafeReleaseNULL(chosen);
+-    if (!seed) return false;
+-    uint64_t h = 0xcbf29ce484222325ull;
+-    for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+-    for (unsigned i = 0; i < 6; ++i) m[i] = (uint8_t)(h >> (8 * i));
+-    m[0] = (uint8_t)((m[0] & 0xfe) | 0x02);
+-    return true;
+-}
+-
+-}  // namespace
++#include "wifi/IcelandWifiAddress.h"
+ 
+ // The wireless framework's connection to the interface (IOServiceOpen type 0), the transport it uses before it falls back to ioctls;
+ // only this one returns the request's own result, which the framework's scan needs to find the end of the result list. Methods, as
+@@ -291,7 +274,7 @@
+ 
+ bool ShengEthernet::start(IOService *provider)
+ {
+-    if (!radioAddress(address) || !IOEthernetController::start(provider)) return false;
++    if (!boardMac(address) || !IOEthernetController::start(provider)) return false;
+     OSDictionary *media = OSDictionary::withCapacity(1);
+     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
+     IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
+@@ -300,7 +283,9 @@
+     OSSafeReleaseNULL(auto1g);
+     OSSafeReleaseNULL(media);
+     if (!ok || !medium) return false;
+-    setProperty("IOBuiltin", true);
++    setProperty("IOBuiltin", kOSBooleanTrue);
++    setProperty("IOPrimaryInterface", kOSBooleanTrue);
++    setProperty("IOMACAddress", address, sizeof(address));
+     setProperty("IOClassNameOverride", "IO80211Controller");
+     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+     interface->setProperty("IOBuiltin", kOSBooleanTrue);
+--- a/package/wifi/IcelandWifiRuntime.cpp
++++ b/package/wifi/IcelandWifiRuntime.cpp
+@@ -48,6 +48,8 @@
+ int iceland_peach_cold_reset_retrain(void);
+ }
+ 
++#include "IcelandWifiAddress.h"
++
+ namespace {
+ constexpr uint64_t kGcc    = 0x00100000ULL;
+ constexpr uint64_t kTlmm   = 0x0f100000ULL;
+@@ -189,21 +191,6 @@
+ 
+ void *pDmaAlloc(size_t n, uint64_t *bus) { return wifiArenaAlloc(n, bus); }
+ void pDmaFree(size_t, void *p, uint64_t) { wifiArenaFree(p); }
+-
+-bool boardMac(uint8_t m[6]) {
+-    uint64_t seed = 0x5041443350524f31ULL;
+-    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+-        if (OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+-            if (id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+-        }
+-        chosen->release();
+-    }
+-    uint64_t h = 0xcbf29ce484222325ULL;
+-    for (unsigned i = 0; i < 8u; ++i) h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ULL;
+-    for (unsigned i = 0; i < 6u; ++i) m[i] = static_cast<uint8_t>(h >> (8u * i));
+-    m[0] = static_cast<uint8_t>((m[0] & 0xfeu) | 0x02u);
+-    return true;
+-}
+ 
+ struct FwCache { char name[32]; uint8_t *data; size_t size; bool tried; } gFw[12] = {};
+ 
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -17,3 +17,13 @@
+ iceland-panel-writecombine.patch
+ iceland-shader-cache.patch
+ iceland-hotpaths.patch
++kqueue-wl-discover-only.patch
++macos-locationd-state-deadlock.patch
++jetsam-thread-wake-guard.patch
++prelinked-corecrypto-start.patch
++rootvnode-union-refcount.patch
++necp-signing-id-without-appid.patch
++persona-serve-pidinfo-by-audit-token.patch
++iceland-volfs-union.patch
++iceland-sleep-ready.patch
++iceland-platform-identity.patch
+--- /dev/null
++++ b/package/wifi/IcelandWifiAddress.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++static inline bool boardMac(uint8_t m[6]) {
++    uint64_t seed = 0x5041443350524f31ULL;
++    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    if (chosen) {
++        if (OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
++            if (id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
++        }
++    }
++    uint64_t h = 0xcbf29ce484222325ULL;
++    for (unsigned i = 0; i < 8u; ++i) h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ULL;
++    for (unsigned i = 0; i < 6u; ++i) m[i] = static_cast<uint8_t>(h >> (8u * i));
++    m[0] = static_cast<uint8_t>((m[0] & 0xfeu) | 0x02u);
++    if (chosen) {
++        chosen->setProperty("mac-address-wifi0", m, 6);
++        chosen->release();
++    }
++    return true;
++}

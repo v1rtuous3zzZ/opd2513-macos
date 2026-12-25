@@ -1,14 +1,36 @@
 --- a/scripts/build-ath12k-wifi.py
 +++ b/scripts/build-ath12k-wifi.py
-@@ -15,6 +15,8 @@
- raw.mkdir(exist_ok=True)
+@@ -2,5 +2,5 @@
+ """Compile the WiFi module (Ath12kWifi) to kernel objects for the board build. Usage: build-ath12k-wifi.py <module dir> <output dir>
+ Prints one line "OBJ <path>" per object. The module fetches its pinned public sources with tools/fetch-sources.sh and lays out its generated include trees with tools/prepare.sh first."""
+-import hashlib, json, shlex, shutil, subprocess, sys
++import hashlib, json, os, shlex, shutil, subprocess, sys
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+@@ -16,5 +16,8 @@
  subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL)
  subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
+-clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
++linux = sys.platform.startswith('linux')
 +peach = Path(sys.argv[3]).resolve()
 +subprocess.run([sys.executable, str(peach / 'apply.py'), str(module)], check=True, stdout=sys.stderr)
- clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
++clang = (os.environ.get('OPD_WIFI_CLANG') or shutil.which('clang')) if linux else subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
  resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
  flags = ['-target', TRIPLE, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
+@@ -81,5 +84,5 @@
+     return raw_obj
+
+-with ThreadPoolExecutor(8) as pool:
++with ThreadPoolExecutor(int(os.environ.get("OPD_WIFI_JOBS", "8"))) as pool:
+     raw_objects = list(pool.map(build, jobs))
+
+@@ -97,5 +100,5 @@
+ objs = [o for _, o, _ in jobs]
+ names = set()
+-llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
++llvm = Path(shutil.which('llvm-objcopy')).parent if linux else Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
+ for o in raw_objects:
+     r = subprocess.run([str(llvm / 'llvm-nm'), '-g', '--defined-only', str(o)], check=True, capture_output=True, text=True)
 --- a/scripts/build-wifi-userspace.py
 +++ b/scripts/build-wifi-userspace.py
 @@ -6,64 +6,22 @@

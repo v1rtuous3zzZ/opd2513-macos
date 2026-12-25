@@ -1,0 +1,58 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -106,6 +106,7 @@
+  * and return through the warm reset vector; the boot core waits in WFI for a board wake
+  * source and resumes via arm_init_cpu(cpu_data_ptr, 0).
+  */
++volatile uint32_t iceland_platform_sleep_ready = 0;
+ void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -564,7 +564,8 @@
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
+-static uint32_t         gSleepDisabledFlag = 0;
++static uint32_t         gSleepDisabledFlag = 1;
++extern "C" volatile uint32_t iceland_platform_sleep_ready;
+ #if defined(__arm64__)
+ extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
+ extern "C" void iceland_willshutdown_arm(void) __attribute__((weak_import));
+@@ -7819,6 +7820,18 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
++		// Board registration can finish after the one-shot boot-complete event.
++		if (!__atomic_load_n(&iceland_platform_sleep_ready, __ATOMIC_ACQUIRE) ||
++		    arm64_platform_sleep_hook == NULL) {
++			err = kPMConfigPreventSystemSleep;
++			break;
++		}
++		if (gSleepDisabledFlag) {
++			uint32_t platformSleep = 0;
++			if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
++				gSleepDisabledFlag = 0;
++			}
++		}
+ 		if (gSleepDisabledFlag) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+@@ -8517,16 +8530,6 @@
+ 				}
+ 			}
+ 
+-#if defined(__arm64__)
+-			/* iceland: platform-sleep=1 with ArmCpu's sleep hook lifts /defaults/sleep-disabled. */
+-			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
+-				uint32_t platformSleep = 0;
+-				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
+-					gSleepDisabledFlag = 0;
+-					IOLog("PMRD: sleep enabled by platform-sleep\n");
+-				}
+-			}
+-#endif
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+ 					privateSleepSystem(kIOPMSleepReasonLowPower);

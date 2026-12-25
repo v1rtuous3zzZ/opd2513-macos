@@ -1,0 +1,132 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1449,21 +1449,87 @@
+ 
+ bool gIOPlatformUUIDAndSerialDone = false;
+ 
++// Keep legacy RAM boot trees usable without changing a supplied identity.
++static void
++icelandSerial(uint64_t chip, char serial[13])
++{
++	static const char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
++	uint64_t hash = 14695981039346656037ULL;
++	for (unsigned i = 0; i < 8; ++i) {
++		hash = (hash ^ (chip & 0xff)) * 1099511628211ULL;
++		chip >>= 8;
++	}
++	serial[0] = 'I';
++	serial[1] = 'C';
++	for (unsigned i = 12; i > 2; --i) {
++		serial[i - 1] = digits[hash % 36];
++		hash /= 36;
++	}
++	serial[12] = 0;
++}
++
++// ConfigureIOKit may finish UUID generation before the platform expert starts.
++static void
++icelandPublishIdentity(IORegistryEntry *root)
++{
++	IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
++	if (defaults) {
++		uint32_t hpr = 1, version = 2;
++		if (!defaults->getProperty("insecure_hpr")) {
++			defaults->setProperty("insecure_hpr", &hpr, sizeof(hpr));
++		}
++		if (!defaults->getProperty("fp-identity-scrambler-version")) {
++			defaults->setProperty("fp-identity-scrambler-version", &version, sizeof(version));
++		}
++		defaults->release();
++	}
++	OSString *existing = OSDynamicCast(OSString, root->getProperty(kIOPlatformSerialNumberKey));
++	if (!existing || !existing->getLength()) {
++		OSData *data = OSDynamicCast(OSData, root->getProperty("serial-number"));
++		OSString *serial = NULL;
++		if (data && data->getLength()) {
++			char raw[64] = {};
++			unsigned len = data->getLength();
++			memcpy(raw, data->getBytesNoCopy(), len < sizeof(raw) ? len : sizeof(raw) - 1);
++			if (raw[0]) {
++				serial = OSString::withCString(raw);
++			}
++		}
++		if (!serial) {
++			uint64_t chip = 0;
++			IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++			if (chosen) {
++				OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
++				if (id && id->getLength() >= sizeof(chip)) {
++					memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
++				}
++				chosen->release();
++			}
++			char fallback[13];
++			icelandSerial(chip, fallback);
++			serial = OSString::withCString(fallback);
++		}
++		if (serial) {
++			root->setProperty(kIOPlatformSerialNumberKey, serial);
++			serial->release();
++		}
++	}
++}
++
+ void
+ IOPlatformExpert::publishPlatformUUIDAndSerial( void )
+ {
+ 	if (!gIOPlatformUUIDAndSerialDone) {
+-		// Parse the serial-number data and publish a user-readable string
+-		if (NULL == getProvider()->getProperty(kIOPlatformSerialNumberKey)) {
+-			OSData* mydata = (OSData*) (getProvider()->getProperty("serial-number"));
+-			if (mydata != NULL) {
+-				OSString *serNoString = createSystemSerialNumberString(mydata);
+-				if (serNoString != NULL) {
+-					getProvider()->setProperty(kIOPlatformSerialNumberKey, serNoString);
+-					serNoString->release();
+-				}
+-			}
+-		}
++		OSData *data = OSDynamicCast(OSData, getProvider()->getProperty("serial-number"));
++		// The legacy decoder reads through byte 20 even for short strings.
++		if (!getProvider()->getProperty(kIOPlatformSerialNumberKey) && data && data->getLength() >= 21) {
++			OSString *serial = createSystemSerialNumberString(data);
++			if (serial) {
++				getProvider()->setProperty(kIOPlatformSerialNumberKey, serial);
++				serial->release();
++			}
++		}
++		icelandPublishIdentity(getProvider());
+ 		IOPlatformExpertDevice *provider = OSDynamicCast(IOPlatformExpertDevice, getProvider());
+ 		assert(provider != NULL);
+ 		provider->generatePlatformUUID();
+@@ -2177,15 +2243,7 @@
+ IOPlatformExpertDevice::configureDefaults( void )
+ {
+ 	createNVRAM();
+-	// Parse the serial-number data and publish a user-readable string
+-	OSData* mydata = (OSData*) (getProperty("serial-number"));
+-	if (mydata != NULL) {
+-		OSString *serNoString = OSString::withCString((const char *)mydata->getBytesNoCopy());
+-		if (serNoString != NULL) {
+-			setProperty(kIOPlatformSerialNumberKey, serNoString);
+-			serNoString->release();
+-		}
+-	}
++	icelandPublishIdentity(this);
+ 	generatePlatformUUID();
+ }
+ 
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -185,7 +185,10 @@
+ 		static char vmm_hide[256];
+ 		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
+ 		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
+-		const char *active_list = NULL;
++		// Also used by concurrent readers while the boot argument is being cached.
++		const char *active_list =
++		    "adid,fairplayd,fairplayd.A2,fairplaydeviceidentityd,akd,accountsd,appleaccountd,apsd,"
++		    "cloudd,amsaccountsd,amsengagementd,AppStore,ndoagent,commerce,storedownloadd,ManagedClient";
+ 		char fallback[256];
+ 		if (state < 2) {
+ 			int expected = 0;

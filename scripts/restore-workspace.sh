@@ -30,7 +30,8 @@ clone_pinned() {
 }
 
 clone_pinned "UniXNU" "https://github.com/UniXNU/UniXNU.git" "7b1237932be1c66c85b39ddb702e1473deb1cc3b"
-git -C "$CHECKOUTS_DIR/UniXNU" submodule update --init --depth 1 drivers/DarwinBoot drivers/QcomGeniSpi
+git -C "$CHECKOUTS_DIR/UniXNU" submodule update --init --depth 1 drivers/DarwinBoot drivers/QcomGeniSpi drivers/SoftwareAES
+git -C "$CHECKOUTS_DIR/UniXNU/drivers/SoftwareAES" apply "$REPO_ROOT/scripts/software-aes.patch"
 clone_pinned "UniXNU-iceland" "https://github.com/zhangxucheng018/UniXNU-iceland.git" "ed9dc17c91cfc994d755c8bc76c2de70aed3c20d"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" submodule update --init --recursive --depth 1
 clone_pinned "UniXNU-sm8850-common" "https://github.com/Sunshineix/UniXNU-sm8850-common.git" "01dc053d5bc4a8590b4f66a65761bbb998de8066"
@@ -59,6 +60,7 @@ git -C "$src" checkout -q FETCH_HEAD -- LICENSE drivers/common/platform/KeyStore
 mkdir -p "$aks"
 cp "$src"/{LICENSE,drivers/common/platform/KeyStoreStandIn.cpp} "$aks/"
 echo "$digest  $aks/KeyStoreStandIn.cpp" | shasum -a 256 -c -
+git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply --directory=drivers/AppleKeyStoreState "$REPO_ROOT/scripts/keystore-26C5035r.patch"
 
 # Keep the RAM-only build free of the boot_b writer and raw input logs.
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-ram-boot.patch"
@@ -78,6 +80,7 @@ done
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v43.patch"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v44.patch"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v45.patch"
+git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v46.patch"
 cp -a "$REPO_ROOT/overlays/UniXNU/." "$CHECKOUTS_DIR/UniXNU/"
 cp -a "$REPO_ROOT/overlays/UniXNU-iceland/." "$CHECKOUTS_DIR/UniXNU-iceland/"
 cp "$CHECKOUTS_DIR/UniXNU-iceland/package/power/OpdButtons.h" "$CHECKOUTS_DIR/UniXNU-sheng/drivers/ShengHidInput/"
