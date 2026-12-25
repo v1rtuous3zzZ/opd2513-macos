@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/metal.yml'
       - 'patches/a840-cache.patch'
+      - 'scripts/test-a840-cache.py'
+      - 'scripts/monitor/air-cache.sh'
+      - 'scripts/monitor/test-air-cache.py'
   workflow_dispatch:
 
 permissions:

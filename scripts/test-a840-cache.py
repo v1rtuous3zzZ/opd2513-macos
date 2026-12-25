@@ -21,6 +21,7 @@ mkdir_p = function(air, "bool mkdir_p(")
 test = r'''
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,13 +34,19 @@ test = r'''
 namespace fs = std::filesystem;
 static std::string allowed;
 static int checked = 0;
-static int policy(pid_t, const char* op, int flags, const char* path=nullptr) {
+// The fourth argument follows the variadic ABI on Darwin arm64.
+static int policy(pid_t, const char* op, int flags, ...) {
     if (!op) return 1;
     assert(strcmp(op, "file-write-create")==0 && flags==0x40000001);
+    va_list args;
+    va_start(args, flags);
+    const char* path = va_arg(args, const char*);
+    va_end(args);
+    assert(path);
     ++checked;
     return allowed != path;
 }
-#define dlsym(handle,symbol) policy
+#define dlsym(handle,symbol) static_cast<nm_sandbox_check_fn>(&policy)
 #ifndef __APPLE__
 #define strlcpy(out,in,n) size_t(snprintf(out,n,"%s",in))
 #endif
