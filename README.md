@@ -18,6 +18,14 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## Desktop policy and application launch (V44)
+
+V44 takes the [OnePlus Pad 2 Pro v0.15.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c5dee36fa8637bc6b558168fc0609f5ae8750547) as its main reference. The [release's job list](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/image/disabled-jobs) documents hardware-specific failures. Only the model catalog policy applies here, plus the [development branch's update notification preference](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/f99b98645db8e18ee6d8fb98bd5b01a1d869f067/image/disabled-jobs). Keep the board's security services, watchdog, entropy seeding and activation settings unchanged.
+
+The developer profile releases previously recorded user overrides, restores animation preferences only when still set to the old profile's values, and leaves wallpaper, Dock pins, icon sizes, magnification and sign-in preferences under user control. The two user jobs are listed in [agents.txt](scripts/desktop/agents.txt). The optional administrator script [tablet-defaults.sh](scripts/desktop/tablet-defaults.sh) accepts `status`, `apply` and `restore`. It manages model downloads and automatic OS installation separately from the user agent. It keeps security data and critical updates enabled. No background process is killed.
+
+The board build follows the [Erhai kernel configuration work](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/kernel/patches/xnu-12377.121.6/local/config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch) for a subset of development statistics. It keeps assertions, I/O tracking and UBSan. Small adjacent reads can reuse up to eight sectors from the existing read-only staging slot. No writable window uses speculative reads. Contact replacements skip the movement rate limit. Battery telemetry is published after processing the reply, retaining the original validity and age checks. Verify application launch on the device separately from the host tests.
+
 ## Integrated board changes (V43)
 
 Apply the [board delta](scripts/iceland-v43.patch) on top of V42. The kernel job builds these changes together. Keep the same V42 A840 plug-in, CPU ceiling, thermal monitoring, 144 Hz display configuration and boot layout.
