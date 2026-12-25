@@ -14,13 +14,23 @@ enum : uint32_t {
 class Buttons {
     uint32_t candidate = 0, stable = 0, first = 0, sent = 0;
     uint64_t changed = 0, began = 0;
-    bool consumed = false;
+    bool consumed = false, wakePress = false;
 
 public:
-    bool active() const { return candidate || stable; }
+    bool active() const { return candidate || stable || wakePress; }
+    void woke() { wakePress = true; }
 
     template<class Send>
     void sample(uint32_t raw, uint64_t now, Send send) {
+        // Discard the wake chord through release. A held volume key
+        // may already have started repeating before suspend.
+        if (wakePress) {
+            if (sent) send(0);
+            candidate = stable = first = sent = 0;
+            consumed = false;
+            wakePress = raw != 0;
+            return;
+        }
         if (candidate != raw) {
             candidate = raw;
             changed = now;

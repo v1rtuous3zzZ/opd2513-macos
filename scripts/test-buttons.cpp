@@ -39,5 +39,9 @@ int main(){
     { Probe p; p.hold(Power); p.hold(Power|Down); p.check({}); }
     { Probe p; p.hold(Power|Up|Down); p.hold(Up|Down); p.check({}); }
     { Probe p; p.hold(Up); p.hold(Up|Power); p.check({}); }
-    std::puts("19 input sequences passed");
+    { Probe p; p.keys.woke(); p.hold(Power,450); p.hold(0); p.hold(Power); p.check({Display}); }
+    { Probe p; p.hold(Power); p.keys.woke(); p.hold(Power|Up); p.hold(Up); p.check({}); }
+    { Probe p; p.hold(Down,500); p.keys.woke(); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Down,0,Keyboard}); }
+    { Probe p; p.keys.woke(); p.hold(0); p.hold(Power); p.hold(Power|Up); p.check({Lock}); }
+    std::puts("23 input sequences passed");
 }

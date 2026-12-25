@@ -215,6 +215,32 @@ index ca7a824..2e130af 100644
          setStr("BatteryHealth", "Good");
          setStr("Serial", "OPD2513BATT0001");
          setStr("Battery Serial", "OPD2513BATT0001");
+diff --git a/package/power/IcelandButtonsProbe.cpp b/package/power/IcelandButtonsProbe.cpp
+index d5be25d..9c7b71b 100644
+--- a/package/power/IcelandButtonsProbe.cpp
++++ b/package/power/IcelandButtonsProbe.cpp
+@@ -381,7 +381,9 @@ void buttonsWorker(void *, wait_result_t) {
+
+     unsigned gestures = 0;
+     (void)PE_parse_boot_argn("iceland-a11y", &gestures, sizeof gestures);
+-    const bool tabletKeys = gestures == 1u && !allowSleep;
++    // Platform suspend uses the power IRQ. It must not take the display
++    // gesture away from the desktop agent while the system is awake.
++    const bool tabletKeys = gestures == 1u && btnSleep == 0u;
+     opd::Buttons keys;
+
+     uint64_t powerHoldDelta = 0, powerHoldUntil = 0;
+@@ -401,8 +403,8 @@ void buttonsWorker(void *, wait_result_t) {
+         bool rawPower = false;
+         uint32_t mask = sampleButtons(allowSleep || tabletKeys, rawPower);
+         if (tabletKeys) {
+-            // Consume the physical power bit locally. No system sleep or
+-            // dark-charge transition is requested by this display-only mode.
++            // The IRQ that woke the tablet is still latched when we resume.
++            if (__atomic_exchange_n(&gSwallowPower, 0, __ATOMIC_ACQ_REL)) keys.woke();
+             uint64_t ns = 0;
+             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+             keys.sample(mask, ns / 1000000ULL, [](uint32_t event) {
 diff --git a/package/power/IcelandCpuFreqProbe.cpp b/package/power/IcelandCpuFreqProbe.cpp
 index f0bfab6..d7966ab 100644
 --- a/package/power/IcelandCpuFreqProbe.cpp
@@ -236,6 +262,64 @@ index f0bfab6..d7966ab 100644
                                      __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
              for (unsigned d = 0; d < scanDomains; ++d) {
                  if (!domTarget[d]) continue;
+diff --git a/package/power/IcelandSleep.cpp b/package/power/IcelandSleep.cpp
+index 2ddafe9..72fb37a 100644
+--- a/package/power/IcelandSleep.cpp
++++ b/package/power/IcelandSleep.cpp
+@@ -299,33 +299,29 @@ void sleepInitThread(void *, wait_result_t) {
+         return;
+     }
+
+-    int rc = -1;
+-    for (unsigned tries = 0; tries <= 240u; ++tries) {
+-        rc = armcpu_sleep_register(&gBoard);
+-        if (rc == 0) break;
+-        IOSleep(250);
+-    }
+-    iceland_sleep_stats[5] = rc;
+-    if (rc != 0) {
+-        iceland_sleep_stats[0] = -3;
+-        iceland_power_log("[sleep] armcpu_sleep_register failed rc=%d\n", rc);
++    // A polling button cannot wake the boot CPU with interrupts masked.
++    // Wait for the existing button setup and both PM callbacks before
++    // publishing the board. ArmCpu returns immediately without a wake SPI.
++    auto wakeReady = [] {
++        return IOService::getPMRootDomain() && iceland_buttons_irq_ready &&
++               iceland_buttons_irq_ready() && iceland_buttons_sleep_check;
++    };
++    for (unsigned tries = 0; tries < 240u && !wakeReady(); ++tries) IOSleep(250);
++    if (!wakeReady()) {
++        iceland_sleep_stats[0] = -7;
++        iceland_power_log("[sleep] no power-key wake IRQ or PM root, leaving board unregistered\n");
+         thread_terminate(current_thread());
+         return;
+     }
+-
+-    IONotifier *notifier = nullptr;
+-    IONotifier *capNotifier = nullptr;
+-    for (unsigned tries = 0; tries <= 240u && !notifier; ++tries) {
+-        if (IOService::getPMRootDomain()) {
+-            notifier = registerSleepWakeInterest(sleepWakeInterest, nullptr, nullptr);
+-            capNotifier = registerPrioritySleepWakeInterest(capabilityChange, nullptr, nullptr);
+-        }
+-        if (!notifier) IOSleep(250);
+-    }
+-    (void)capNotifier;
+-    if (!notifier) {
+-        iceland_sleep_stats[0] = -4;
+-        iceland_power_log("[sleep] registerSleepWakeInterest failed\n");
++    IONotifier *notifier = registerSleepWakeInterest(sleepWakeInterest, nullptr, nullptr);
++    IONotifier *capNotifier = registerPrioritySleepWakeInterest(capabilityChange, nullptr, nullptr);
++    const int rc = (notifier && capNotifier) ? armcpu_sleep_register(&gBoard) : -1;
++    iceland_sleep_stats[5] = rc;
++    if (rc != 0) {
++        iceland_sleep_stats[0] = (notifier && capNotifier) ? -3 : -4;
++        if (notifier) notifier->remove();
++        if (capNotifier) capNotifier->remove();
++        iceland_power_log("[sleep] board registration failed rc=%d\n", rc);
+         thread_terminate(current_thread());
+         return;
+     }
 diff --git a/package/wifi/IcelandWifiNet.cpp b/package/wifi/IcelandWifiNet.cpp
 index 06bcd5c..a98985b 100644
 --- a/package/wifi/IcelandWifiNet.cpp

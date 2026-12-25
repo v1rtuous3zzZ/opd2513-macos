@@ -15,6 +15,7 @@ gpu = (pkg / 'adreno840/IcelandGpuPower.cpp').read_text()
 wifi = (pkg / 'wifi/IcelandWifiNet.cpp').read_text()
 batt = (pkg / 'power/IcelandBatteryProbe.cpp').read_text()
 panel = (pkg / 'power/IcelandBacklight.cpp').read_text()
+sleep = (pkg / 'power/IcelandSleep.cpp').read_text()
 
 
 def span(source, first, end):
@@ -139,6 +140,36 @@ uint32_t gSystemAsleep,gDisplayOff,gClamshellDark;
 ''' + span(wifi,'void sync_link_quality(', '#endif') + span(
     batt,'struct BatterySnapshot {','struct IcelandBattmgr {') + span(
     panel,'extern "C" bool iceland_panel_dark(void) {','extern "C" void iceland_backlight_sleep') + r'''
+namespace suspendTest {
+int flags,tries,registered,removed,iceland_sleep_stats[8];
+int gBoard,sleepWakeInterest,capabilityChange;
+void IOSleep(int ms){assert(ms==250);++tries;}
+struct IOService {static bool getPMRootDomain(){return flags&1;}};
+bool irq(){return (flags&2) && tries>=2;}
+bool (*iceland_buttons_irq_ready)()=irq;
+bool (*iceland_buttons_sleep_check)()=irq;
+struct IONotifier {void remove(){++removed;}} note;
+IONotifier* registerSleepWakeInterest(int,void*,void*){return flags&4 ? &note : nullptr;}
+IONotifier* registerPrioritySleepWakeInterest(int,void*,void*){return flags&8 ? &note : nullptr;}
+int armcpu_sleep_register(int*){++registered;return flags&16 ? 0 : -1;}
+void iceland_power_log(const char*,...){}
+void thread_terminate(int){}
+int current_thread(){return 0;}
+void prepare(){
+''' + span(sleep,'    auto wakeReady =', '    iceland_power_log("[sleep] READY:') + r'''
+}
+void run(){
+    for(flags=0;flags<32;++flags){
+        tries=registered=removed=iceland_sleep_stats[0]=0;
+        prepare();
+        assert(tries==((flags&3)==3 ? 2 : 240));
+        assert(registered==((flags&15)==15));
+        assert((iceland_sleep_stats[0]==2)==(flags==31));
+        assert(removed==((flags&3)==3 && flags!=31 ? !!(flags&4)+!!(flags&8) : 0));
+    }
+    puts("PASS: 32 sleep registration states including late IRQ and failed notification cleanup");
+}
+}
 void checkServices(){
     for(int state:{NW_STA_IDLE,NW_STA_AUTH,NW_STA_UP}){
         for(int signal:{0,-50,-75,-76,-82,-83,-100}){
@@ -272,7 +303,7 @@ void checkHint(){
     gCpuSleepLocked=1;now=200000000;iceland_ufs_read_activity();assert(wakes==1);
 }
 int main(){
-    checkSlots();checkStorage();checkHint();checkPower();checkServices();
+    checkSlots();checkStorage();checkHint();checkPower();checkServices();suspendTest::run();
     puts("PASS: 256 direct slot states, concurrent immutable reads, I/O errors and write bounds, input tail and sleep");
 }
 '''
