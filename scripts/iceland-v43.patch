@@ -1,0 +1,309 @@
+diff --git a/package/IcelandUfs.cpp b/package/IcelandUfs.cpp
+index 1798e9b..ecaae97 100644
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -24,6 +24,10 @@ class IcelandUfsWindow : public IOBlockStorageDevice {
+     uint32_t blockBytes_ = 512;
+     uint64_t capacityBlks_ = 0;
+     uint8_t *bounce_ = nullptr;
++    // One immutable read may hand its result to IOKit while the controller
++    // works on the next request. The reserve is guarded by the shared UFS lock.
++    uint8_t *copySlot_ = nullptr;
++    bool copying_ = false;
+     bool online_ = false;
+     char product_[64] = {};
+
+@@ -123,6 +127,10 @@ bool IcelandUfsWindow::start(IOService *provider)
+         return false;
+     }
+
++    if (!spec_.writable) {
++        copySlot_ = static_cast<uint8_t *>(IOMalloc(kMaxChunkBytes));
++    }
++
+     OSDictionary *characteristics = OSDictionary::withCapacity(1);
+     OSString *medium = OSString::withCString(kIOPropertyMediumTypeSolidStateKey);
+     if (characteristics && medium && characteristics->setObject(kIOPropertyMediumTypeKey, medium)) {
+@@ -165,6 +173,10 @@ void IcelandUfsWindow::free()
+         IOFree(bounce_, kMaxChunkBytes);
+         bounce_ = nullptr;
+     }
++    if (copySlot_) {
++        IOFree(copySlot_, kMaxChunkBytes);
++        copySlot_ = nullptr;
++    }
+     IOBlockStorageDevice::free();
+ }
+
+@@ -189,6 +201,7 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+     uint64_t done = 0;
+     IOReturn status = kIOReturnSuccess;
+
++    if (!isWrite && !spec_.writable) iceland_ufs_read_activity();
+     iceland_ufs_io_lock();
+     while (online_ && done < totalBytes) {
+         const uint64_t curByte = baseByte + done;
+@@ -219,11 +232,24 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+                 break;
+             }
+         } else {
+-            if (opd_ufs_unixnu_read(startLba, secs, bounce_) != 0) {
++            const bool overlap = copySlot_ && !copying_;
++            uint8_t *data = overlap ? copySlot_ : bounce_;
++            if (opd_ufs_unixnu_read(startLba, secs, data) != 0) {
+                 status = kIOReturnIOError;
+                 break;
+             }
+-            if (buffer->writeBytes(done, bounce_ + skip, take) != take) {
++            // The hardware transaction is complete. Other windows, the APFS
++            // store and log flushes can now use the single shared DMA slot.
++            if (overlap) {
++                copying_ = true;
++                iceland_ufs_io_unlock();
++            }
++            const auto copied = buffer->writeBytes(done, data + skip, take);
++            if (overlap) {
++                iceland_ufs_io_lock();
++                copying_ = false;
++            }
++            if (copied != take) {
+                 status = kIOReturnIOError;
+                 break;
+             }
+@@ -232,6 +258,7 @@ IOReturn IcelandUfsWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
+     }
+     iceland_ufs_io_unlock();
+
++    if (status == kIOReturnSuccess && done != totalBytes) status = kIOReturnNotReady;
+     completion->action(completion->target, completion->parameter, status, done);
+     return kIOReturnSuccess;
+ }
+diff --git a/package/IcelandUfsApi.h b/package/IcelandUfsApi.h
+index a767f84..7ac15e2 100644
+--- a/package/IcelandUfsApi.h
++++ b/package/IcelandUfsApi.h
+@@ -21,6 +21,7 @@ void opd2513_psci_reset_now(const char *reason);
+ void opd2513_log_putc(char c);
+
+ /* Shared serialization lock between IcelandUfsWindow, NativeRamBlock persistent store, and periodic log flush */
++void iceland_ufs_read_activity(void);
+ void iceland_ufs_io_lock(void);
+ void iceland_ufs_io_unlock(void);
+
+diff --git a/package/adreno840/IcelandGpuPower.cpp b/package/adreno840/IcelandGpuPower.cpp
+index cba0d13..9e47cc0 100644
+--- a/package/adreno840/IcelandGpuPower.cpp
++++ b/package/adreno840/IcelandGpuPower.cpp
+@@ -943,7 +943,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
+           ihf_gpu_levels[minLevel].khz / 1000, ihf_gpu_levels[topMax].khz / 1000, ihf_gpu_levels[cur].khz / 1000);
+     uint64_t gentleWakeTicks = 0, uiBurstTicks = 0;
+     nanoseconds_to_absolutetime(48ull * NSEC_PER_MSEC, &gentleWakeTicks);
+-    nanoseconds_to_absolutetime(260ull * NSEC_PER_MSEC, &uiBurstTicks);
++    // Sustain through a short gap between frames, not a quarter second of
++    // silence. The independent 200 ms touch pulse and busy policy still apply.
++    nanoseconds_to_absolutetime(96ull * NSEC_PER_MSEC, &uiBurstTicks);
+     uint64_t lastBusy = gpuDcvsBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
+     uint64_t runNs = 0, wakeUntil = 0, uiBurstUntil = 0;
+     uint32_t down = 0, hold = 0;
+@@ -1040,7 +1042,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
+                 absolutetime_to_nanoseconds(t - lastSubmitT, &sinceSubmit);
+                 if (sinceSubmit <= 45ull * NSEC_PER_MSEC) {
+                     // Continuous multi-frame compositing (>22 fps: window drag, scroll, gesture, mouse/touch):
+-                    // latch smooth 120 Hz UI floor + full DDR BW for 260 ms, while 1 Hz idle ticks never trigger it.
++                    // hold the UI floor for 96 ms, while 1 Hz idle ticks never trigger it.
+                     uiBurstUntil = t + uiBurstTicks;
+                 } else {
+                     // Cold single frame (e.g. clock tick / 1 Hz dashboard redraw): modest 342 MHz wake only.
+@@ -1142,7 +1144,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
+         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
+         uint32_t minBw = 3u;
+         if (lastGpuT < 960 && lastBattT < 445) {
+-            if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
++            if (!lpmOn && (uiActive || smoothBusy >= 30u || want >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
+             else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
+         }
+         if (want != cur || bootBwExpired || minBw != prevMinBw) {
+diff --git a/package/dp/NativeLegacyDisplay.cpp b/package/dp/NativeLegacyDisplay.cpp
+index 42801d0..af072fa 100644
+--- a/package/dp/NativeLegacyDisplay.cpp
++++ b/package/dp/NativeLegacyDisplay.cpp
+@@ -568,6 +568,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             dpoDirectActive=false;dpoShown=-1;dpoPrev=-1;dpoPendingSlot=-1;
+         }
+     }
++    // Boot flags are immutable. Do not scan the boot command line on every swap.
++    unsigned transferEnabled=0,validateEnabled=0;
+     bool logicalPM=false;
+     bool transferred=false;
+     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
+@@ -606,9 +608,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+                 native_legacy_surface_height(surface),native_legacy_surface_stride(surface),native_legacy_surface_format(surface),
+                 native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+         }
++        if(!native_legacy_ring_cap)return;
+         uint32_t submitted=0,retired=0;uint32_t outstanding=0;
+         if(&native_adreno_fences && native_adreno_fences(&submitted,&retired)){const int32_t d=int32_t(submitted-retired);outstanding=d>0?(d>255?255:uint32_t(d)):0;}
+-        if(!native_legacy_ring_cap)return;
+         const uint32_t n=native_legacy_ring_count;volatile uint64_t *at=native_legacy_ring[n&(native_legacy_ring_cap-1)];
+         at[0]=nowUs();
+         at[1]=uint64_t(event)<<56|uint64_t(slot+1)<<48|uint64_t(validatedCount()&255)<<40|uint64_t(outstanding)<<24|((uintptr_t(request)>>4)&0xffffff);
+@@ -1007,9 +1009,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             }
+             directSlots[k].used=directClock;return int(k);
+         }
+-        for(unsigned k=0;pick<0 && k<kDirectSlots;++k) {
+-            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
+-            if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
++        // A generation change must reuse its exact slot. Otherwise inspect
++        // all four slots before evicting any live IOSurface mapping.
++        if(pick<0) {
++            for(unsigned k=0;k<kDirectSlots;++k) {
++                if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
++                if(!directSlots[k].surface){pick=int(k);break;}
++                if(pick<0 || directSlots[k].used<directSlots[pick].used)pick=int(k);
++            }
+         }
+         if(pick<0)return -1;
+         DirectSlot &slot=directSlots[pick];
+@@ -1711,6 +1718,8 @@ public:
+         applyStateRequest(&request,false);
+     }
+     bool start(IOService *provider) override {
++        PE_parse_boot_argn("offline-legacy-transfer",&transferEnabled,sizeof(transferEnabled));
++        PE_parse_boot_argn("offline-legacy-validate",&validateEnabled,sizeof(validateEnabled));
+         unsigned observe=0;
+         phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
+         if(!startDisplay(provider))return false;
+@@ -1833,7 +1842,7 @@ public:
+         kicking=false;
+     }
+     void kickOnce() {
+-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
++        const unsigned enabled=transferEnabled;
+         stat(1);
+         if(enabled!=1 || !logicalPM || !bootMapping || !scans()){if(!dpOut)stat(3);return;}
+         if(transferred) {
+@@ -2306,7 +2315,7 @@ public:
+         auto bytes=reinterpret_cast<const unsigned char *>(request);
+         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
+         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
+-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
++        const unsigned enabled=validateEnabled;
+         if(enabled==1 && logicalPM && scans() && bootMapping && request) {
+             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+diff --git a/package/power/IcelandCpuFreqProbe.cpp b/package/power/IcelandCpuFreqProbe.cpp
+index 3b2638c..f0bfab6 100644
+--- a/package/power/IcelandCpuFreqProbe.cpp
++++ b/package/power/IcelandCpuFreqProbe.cpp
+@@ -26,6 +26,7 @@ void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)
+ void iceland_cpufreq_probe(void);
+ void iceland_cpufreq_sleep(bool entering);
+ void iceland_input_boost(uint32_t ms);
++void iceland_ufs_read_activity(void);
+ void iceland_gpu_input_boost(uint32_t ms) __attribute__((weak_import));
+ void iceland_gpu_activity_notify(uint32_t busyPct);
+ int32_t iceland_soc_max_temp_deci(void);
+@@ -43,6 +44,7 @@ extern void processor_cpu_load_info(void *processor, uint32_t ticks[4]) __attrib
+ namespace {
+ volatile uint64_t gBootBoostUntilNs = 0;
+ volatile uint64_t gInputBoostUntilNs = 0;
++volatile uint64_t gReadUntilNs = 0;
+ volatile uint64_t gGpuLightUntilNs = 0;
+ volatile uint64_t gGpuHeavyUntilNs = 0;
+ volatile uint64_t gWakeCapUntilNs = 0;
+@@ -447,7 +449,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
+         uint64_t lastTsensNs = 0;
+         uint64_t lastThermalUpNs = 0;
+         uint64_t lastLogNs = 0;
+-        // 25 s boot boost for fast launchd/WindowServer bring-up before entering cool dynamic DVFS.
++        // Keep the 25 s boot ceiling, but choose the floor from actual demand.
++        bool coolSample = false;
+         __atomic_store_n(&gBootBoostUntilNs, nowNs() + 25000000000ULL, __ATOMIC_RELEASE);
+         for (unsigned d = 0; d < scanDomains; ++d) {
+             __atomic_store_n(&gCpuLiveMaxMHz[d], domMHz(d, domTarget[d]), __ATOMIC_RELEASE);
+@@ -481,6 +484,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
+             const bool wakeFresh = (__atomic_exchange_n(&gWakeFreshSample, 0u, __ATOMIC_ACQ_REL) != 0u);
+             const bool anyBoost0 =
+                 (now0 < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE)) ||
++                (now0 < __atomic_load_n(&gReadUntilNs, __ATOMIC_ACQUIRE)) ||
+                 (now0 < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE)) ||
+                 (now0 < __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_ACQUIRE)) ||
+                 (now0 < __atomic_load_n(&gGpuHeavyUntilNs, __ATOMIC_ACQUIRE));
+@@ -517,6 +521,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
+                 if (allowClimb) lastThermalUpNs = tNs;
+                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
+                 const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
++                coolSample = (&iceland_battery_temp_deci != nullptr) && temp[0] > 0 && temp[1] > 0 && temp[0] < 700 && temp[1] < 700 &&
++                             battT > 0 && battT < 390;
+                 if (temp[0] > -1000) __atomic_store_n(&gCpuLiveTempDeci[0], temp[0], __ATOMIC_RELEASE);
+                 if (temp[1] > -1000) __atomic_store_n(&gCpuLiveTempDeci[1], temp[1], __ATOMIC_RELEASE);
+                 int32_t maxT = (temp[0] > temp[1]) ? temp[0] : temp[1];
+@@ -591,7 +597,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
+             }
+
+             // Compute per-cluster target OPP independently and apply via PDP fast-channel
+-            const bool lpmActive = (!bootBoost && &iceland_pm_lpm != nullptr &&
++            const bool reading = coolSample && tNs < __atomic_load_n(&gReadUntilNs, __ATOMIC_ACQUIRE);
++            const bool lpmActive = (&iceland_pm_lpm != nullptr &&
+                                     __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
+             for (unsigned d = 0; d < scanDomains; ++d) {
+                 if (!domTarget[d]) continue;
+@@ -601,12 +608,17 @@ void cpufreqWorker(void *arg, wait_result_t) {
+                 if (bootBoost && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
+                 uint32_t floor = idleLvl[d];
+                 if (bootBoost) {
+-                    floor = effCap;
++                    // A busy core can still select the old ceiling below.
++                    // Do not keep both clusters there while launchd waits for I/O.
++                    floor = coolSample ? pctLvl(d, d == 0u ? 48u : 36u) : idleLvl[d];
++                    if (inputBoost && coolSample) floor = effCap;
+                 } else {
+                     if (inputBoost && inputFloor[d] > floor) floor = inputFloor[d];
+                     if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
+                     if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
+                 }
++                // Cover only the tail of an interactive read burst on the M cluster.
++                if (reading && !lpmActive && d == 0u && floor < pctLvl(0, 40u)) floor = pctLvl(0, 40u);
+                 if (floor > effCap) floor = effCap;
+
+                 uint32_t want = floor;
+@@ -695,6 +707,7 @@ extern "C" void iceland_cpu_telemetry(uint32_t out[8]) {
+ extern "C" void iceland_cpufreq_sleep(bool entering) {
+     if (!__atomic_load_n(&gCpuWorkerReady, __ATOMIC_ACQUIRE)) return;
+     if (entering) {
++        __atomic_store_n(&gReadUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gInputBoostUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gGpuLightUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gGpuHeavyUntilNs, 0ULL, __ATOMIC_RELEASE);
+@@ -713,6 +726,7 @@ extern "C" void iceland_cpufreq_sleep(bool entering) {
+     } else {
+         // Do not fire a blind 3.0/3.5 GHz + GPU L15 boost on wake; let real load/touch drive DVFS
+         // under a 5 s post-wake efficiency cap so background wake bursts stay cool.
++        __atomic_store_n(&gReadUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gInputBoostUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gGpuLightUntilNs, 0ULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&gGpuHeavyUntilNs, 0ULL, __ATOMIC_RELEASE);
+@@ -724,6 +738,22 @@ extern "C" void iceland_cpufreq_sleep(bool entering) {
+     }
+ }
+
++// Erhai-style I/O wait hint. A read may bridge a gap after touch, never
++// restart a cold background boost or extend the GPU/input window.
++extern "C" void iceland_ufs_read_activity(void) {
++    if (!__atomic_load_n(&gCpuWorkerReady, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&gCpuSleepLocked, __ATOMIC_ACQUIRE)) return;
++    const uint64_t input = __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE);
++    if (!input) return;
++    const uint64_t now = nowNs();
++    if (now < input || now - input >= 300000000ULL) return;
++    uint64_t old = __atomic_load_n(&gReadUntilNs, __ATOMIC_RELAXED);
++    if (old > now + 20000000ULL) return;
++    if (__atomic_compare_exchange_n(&gReadUntilNs, &old, now + 50000000ULL, false,
++                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED) && now >= old)
++        thread_wakeup(event_t(&gBoostWait));
++}
++
+ extern "C" void iceland_input_boost(uint32_t ms) {
+     if (__atomic_load_n(&gCpuSleepLocked, __ATOMIC_ACQUIRE) != 0u) return;
+     const uint64_t until = nowNs() + (uint64_t)ms * 1000000ULL;
