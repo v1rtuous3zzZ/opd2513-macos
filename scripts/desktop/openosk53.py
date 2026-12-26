@@ -35,6 +35,34 @@ def prepare(work, archive):
     subprocess.run(['patch','-p1','-f','-F','0'], input=data.encode(), cwd=work, check=True)
     verify(work)
 
+def verify_interrupted_input(control, view, popup):
+    # The keyboard is nonactivating. A new frontmost PID can keep the same
+    # layout and focused text role, so neither hide nor rebuild is guaranteed.
+    observed=control.split('private func observeEnvironment()',1)[1].split('@objc private func frontmostAppChanged',1)[0]
+    assert 'inputTargetPID = workspace.frontmostApplication?.processIdentifier' in observed
+    for event in ('willSleepNotification','screensDidSleepNotification','sessionDidResignActiveNotification'):
+        assert 'NSWorkspace.'+event in observed
+    assert 'workspace.notificationCenter.addObserver(' in observed
+    assert '#selector(workspaceSuspended(_:)), name: name' in observed
+    suspended=control.split('func workspaceSuspended(',1)[1].split('private func observeEnvironment()',1)[0]
+    assert 'cancelPendingInput()' in suspended
+    activation=control.split('func frontmostAppChanged(',1)[1].split('if !isSelf',1)[0]
+    assert 'if let pid = app?.processIdentifier, pid != inputTargetPID {' in activation
+    assert activation.index('inputTargetPID = pid') < activation.index('cancelPendingInput()')
+    cancel=control.split('private func cancelPendingInput()',1)[1].split('}',1)[0]
+    assert 'keyboardView?.cancelTouches()' in cancel and 'variantPopup.dismiss()' in cancel
+    touches=view.split('func cancelTouches()',1)[1].split('private func layoutKeys()',1)[0]
+    assert 'keyViews.forEach { $0.cancelPress() }' in touches and 'suggestionBar.cancelDwell()' in touches
+    assert 'buttons.forEach { $0.cancelDwell() }' in view and 'dwellTimer?.invalidate()' in view
+    assert 'guard sender.superview === self, window?.isVisible == true' in view
+    select=popup.split('view.onPress =',1)[1].split('view.frame =',1)[0]
+    assert select.index('self.panel === panel, panel.isVisible') < select.index('onSelect(variant)')
+    assert 'forEach { $0.cancelPress() }' in popup.split('func dismiss()',1)[1]
+    press=view.split('func cancelPress()',1)[1].split('}',1)[0]
+    for action in ('stopRepeating()', 'longPressTimer?.invalidate()', 'cancelDwell()', 'longPressTriggered = true'):
+        assert action in press
+    assert 'if firesOnMouseUp, !longPressTriggered' in view
+
 def verify(work):
     src=work/'Sources'
     assert 'MIT License' in (work/'LICENSE').read_text()
@@ -57,6 +85,8 @@ def verify(work):
     panel=(src/'OpenOSK/KeyboardPanel.swift').read_text()
     assert '.nonactivatingPanel' in panel and 'canBecomeKey: Bool { false }' in panel
     control=(src/'OpenOSK/KeyboardController.swift').read_text()
+    verify_interrupted_input(control, (src/'OpenOSK/KeyboardView.swift').read_text(),
+                             (src/'OpenOSK/VariantPopup.swift').read_text())
     assert 'injector.pressKey(resolved.keyCode' in control and 'visibleFrame.contains(restoredFrame)' in control
     assert 'guard preferences.terminalCompletionsEnabled && !loadedShell' in control
     assert 'injector.pressKey(SpecialKey.space.keyCode, flags: .maskControl)' in control

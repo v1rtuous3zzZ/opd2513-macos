@@ -15,6 +15,7 @@ apply_once() {
 apply_once "$SHENG" "$GITHUB_WORKSPACE/scripts/iceland-wifi.patch"
 apply_once "$ATH_DIR" "$GITHUB_WORKSPACE/scripts/ath12k-power.patch"
 apply_once "$ATH_DIR" "$GITHUB_WORKSPACE/scripts/ath12k-rx52.patch"
+python3 -B "$GITHUB_WORKSPACE/scripts/test-wifi57.py" "$RUNNER_TEMP/ws/checkouts/UniXNU-iceland" "$ATH_DIR"
 python3 -B "$GITHUB_WORKSPACE/scripts/test-rx52.py" "$ATH_DIR"
 # WCN7860 hw2.0 patches apply after preparation. The pinned 61c3fac has no AWDL RX hook.
 PEACH_SRC="$RUNNER_TEMP/peach-source"

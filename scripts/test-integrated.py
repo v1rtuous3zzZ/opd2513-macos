@@ -483,6 +483,37 @@ int current_thread(){return 0;}
 void prepare(){
 ''' + span(sleep,'    auto wakeReady =', '    iceland_power_log("[sleep] READY:') + r'''
 }
+// XNU can send both power-on notifications after WillSleep was cancelled,
+// without ever running the low-level sleepPrepare callback.
+namespace wakeCycle {
+''' + span(sleep, 'enum WakeSource : int', '\n') + r'''
+volatile int gWakeSource = WakeNone;
+constexpr unsigned kPowerIntid = 778, kWakeSource = 1;
+struct Root {
+    int claimed = 0, active = 0;
+    void claimSystemWakeEvent(Root*, unsigned, const char*) { ++claimed; }
+    void requestUserActive(Root*, const char*) { ++active; }
+};
+''' + span(sleep, 'int sleepShouldWake(', 'void sleepRestore()') + r'''
+void cycle(Root *root, bool power){
+    ''' + span(sleep, 'case kIOMessageSystemWillSleep: {', '        const bool pwrArmed').split('{',1)[1] + r'''
+    if (power) assert(sleepShouldWake(kPowerIntid));
+    ''' + span(sleep, 'case kIOMessageSystemWillPowerOn:', '        break;').split(':',1)[1] + r'''
+    ''' + span(sleep.split('case kIOMessageSystemHasPoweredOn: {',1)[1],
+               'if (root && gWakeSource == WakePower)', '        if (iceland_backlight_sleep)') + r'''
+}
+void check(){
+    Root root;
+    flags=2; tries=2;
+    cycle(&root, true);
+    assert(root.claimed==1 && root.active==1);
+    cycle(&root, false);
+    assert(root.claimed==1 && root.active==1);
+    cycle(&root, true);
+    assert(root.claimed==2 && root.active==2);
+    puts("PASS: cancelled sleep does not replay the previous power key");
+}
+}
 void run(){
     for(flags=0;flags<32;++flags){
         tries=registered=removed=iceland_sleep_stats[0]=0;
@@ -498,6 +529,7 @@ void run(){
         assert(removed==((flags&3)==3 && flags!=31 ? !!(flags&4)+!!(flags&8) : 0));
     }
     puts("PASS: 32 sleep registration states including late IRQ and failed notification cleanup");
+    wakeCycle::check();
 }
 }
 void checkServices(){
@@ -524,7 +556,60 @@ void checkServices(){
     }
     puts("PASS: Wi-Fi signal thresholds and disconnect, screen power, 384 charge states");
 }
+namespace gpuIdleTest {
+struct Ring {
+    uint32_t submitted = 0, cached = 0;
+    uint32_t lastSubmitted() const { return submitted; }
+    uint32_t completedFence() const { return cached; }
+} gRing;
+unsigned queries;
+uint32_t issued, retired, ringDone;
+bool known, submitDuringRead;
+bool native_adreno_fences_detail(uint32_t *out, uint32_t *complete, uint32_t *detail) {
+    ++queries;
+    if (submitDuringRead) ++gRing.submitted;
+    *out=issued; *complete=retired; detail[0]=ringDone;
+    return known;
+}
+void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out=n; }
+bool sample(uint32_t previous, unsigned percent, bool expectPulse, bool burst=false) {
+    const uint64_t NSEC_PER_MSEC=1000000, t=100*NSEC_PER_MSEC, ns=100, busyNs=percent;
+    const uint64_t gentleWakeTicks=48*NSEC_PER_MSEC, uiBurstTicks=96*NSEC_PER_MSEC;
+    uint32_t lastSubmitted=previous;
+    uint64_t lastSubmitT=burst?t-NSEC_PER_MSEC:1, sinceSubmit=0, uiBurstUntil=0;
+    uint64_t wakeUntil=previous==gRing.submitted?t+1:0;
+''' + span(gpu,'        const uint32_t submitted = gRing.lastSubmitted();','        const uint32_t busyPct =') + r'''
+    assert((wakeUntil>t)==expectPulse);
+    if (burst) assert(uiBurstUntil==t+uiBurstTicks);
+    if (newSubmission && !burst) assert(wakeUntil==t+gentleWakeTicks);
+    return active;
+}
+void run(){
+    gRing={43,42}; issued=retired=ringDone=43; known=true;
+    assert(sample(42,0,true) && queries==0);  // normal display
+    assert(sample(42,0,false,true) && queries==0);
+    gDisplayOff=1;
+    assert(sample(42,0,true) && queries==0); // new submission
+    assert(sample(43,2,true) && queries==0); // busy at the 2% boundary
+    assert(!sample(43,1,false) && queries==1);
+    assert(gRing.cached==42); // governor must not retire jobs
+    known=false; assert(sample(43,0,true));
+    known=true; retired=42; assert(sample(43,0,true));
+    retired=43; ringDone=42; assert(sample(43,0,true));
+    ringDone=43; issued=44; assert(sample(43,0,true));
+    issued=43; submitDuringRead=true; assert(sample(43,0,true));
+    submitDuringRead=false; queries=0;
+    gRing={44,44}; assert(!sample(44,0,false) && queries==0);
+    assert(!sample(43,0,true) && queries==0);
+    gRing={1,UINT32_MAX}; issued=retired=ringDone=1;
+    assert(!sample(1,0,false) && queries==1);
+    gDisplayOff=0;
+    assert(sample(UINT32_MAX,0,true) && queries==1);
+    puts("PASS: dark-frame boost, delayed retirement, unavailable fences and concurrent submission");
+}
+}
 void checkPower(){
+    gpuIdleTest::run();
     for(unsigned d=0;d<2;++d) {
         unsigned top=d?14:18;
         for(unsigned cap=1;cap<=top;cap++)for(unsigned flags=0;flags<64;flags++)

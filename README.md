@@ -18,6 +18,18 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## V57 sleep and resume
+
+This candidate uses the [OPD2513 device sources at ed9dc17](https://github.com/UniXNU/UniXNU-iceland/tree/ed9dc17c91cfc994d755c8bc76c2de70aed3c20d) and the V53 RAM layout. The native job builds the keyboard, button agent and kernel from one checkout. The desktop archive retains the filename `desktop53.tar.gz` for local packaging.
+
+- Clear the previous power-key wake source before each sleep attempt. This also covers a cancellation before the low-level prepare callback. Compare the [same board's cover and dock work](https://github.com/takasugl/UniXNU-iceland/blob/ffc177de5a642780b9cb9b5df40059abd7ebd981/package/power/IcelandSleep.cpp#L253-L256). This build keeps the power key as its wake source.
+- If the panel goes back to sleep while the touch controller is settling or retrying, stop the recovery sequence. Allow any operation already in progress to finish.
+- When the screen is dark and the GPU is quiet, check a stale pending fence against the [nonblocking driver snapshot](https://github.com/UniXNU/Adreno740/blob/fabdf173f4de125f4e5d09c961539658694e95f6/NativeAdrenoPublish.cpp#L1927-L1947). New work, contention and incomplete frames keep the existing busy policy. See the [Adreno 840 retirement issue on Y700](https://github.com/juniorWee/y700-gen5-macos/blob/a64ad128660f3d0d0d5279dab34c01616503348f/docs/baldur-gpu-display.md#L27-L33).
+- Preserve an active Wi-Fi scan, join or connection when the system repeats an ON request. Allow real starts and recovery after OFF or reset. Related patterns appear in [Sheng](https://github.com/UniXNU/UniXNU-sheng/blob/82b9ecf61bb4509fd69581cc8e160cc4a2e81272/package/WifiNet.cpp#L719) and [Baldur](https://github.com/juniorWee/y700-gen5-macos/blob/a64ad128660f3d0d0d5279dab34c01616503348f/src/UniXNU-baldur/package/BaldurWifi/BaldurWifiNet.cpp#L807-L821).
+- Cancel held keys, repeat timers and alternate-key popups when the foreground process changes, the screen sleeps or the active session switches. The existing Aqua session and Accessibility permission requirements still apply.
+
+The host tests replay driver state transitions. Device checks still need two consecutive sleep and wake cycles, the first touch after wake, Wi-Fi reconnection, interrupted typing and unplugged standby measurements. No flash or slot switch is part of this release.
+
 ## V52 verification
 
 Start with the same RAM-only boot and thermal limits as V51. The macOS build exports `desktop52.tar.gz` alongside the firmware-free native kernel. On-device results are pending.

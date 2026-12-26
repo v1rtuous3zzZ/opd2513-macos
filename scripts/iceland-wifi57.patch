@@ -1,0 +1,75 @@
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -67,6 +67,7 @@
+ // (the header declares it without C linkage; the symbol is the C one)
+ extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+ extern "C" uint32_t opd_wifi_msi_count(void);
++extern "C" bool opd_wifi_radio_ready(void);
+ extern "C" void opd_wifi_refill(uint32_t freeBefore, uint32_t posted, uint32_t missing);
+
+ namespace {
+@@ -714,27 +715,35 @@
+   if (set) {
+     switch (type) {
+     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
+-      if (gSleepRadioOff) { gPower = in[2] != 0; return 0; }
+       static bool gSawPowerOn = false;
+       static bool gBootGuardUsed = false;
++      bool wanted = in[2] != 0;
++      if (wanted) gSawPowerOn = true;
++      if (gSleepRadioOff) { gPower = wanted; return 0; }
+       const uint64_t nowMs = continuous_ms();
+-      if (in[2] != 0) gSawPowerOn = true;
+-      // Ignore a single stale persisted OFF replay from airportd during the first 25s of boot uptime so Wi-Fi boots ON cleanly.
+-      // Never lock out subsequent user OFF toggles (previously measured from first kPower call instead of boot uptime).
+-      if (in[2] == 0 && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ULL) {
++      // Ignore the first stale boot OFF only while the requested state is still ON.
++      if (!wanted && gPower && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ULL) {
+         gBootGuardUsed = true;
+-        gPower = true;
++        wanted = true;
+         log(6, "wifi-net: power set 0 ignored during boot guard (up=%llu ms) -> keeping ON",
+             static_cast<unsigned long long>(nowMs));
+-        nw_wifi_power(true);
+-        sheng_wifi_wake();
+-        post_event(kEvPowerChanged, nullptr, 0);
+-        post_driver_available(true);
+-        return 0;
++      } else {
++        gUserJoin = true;
++        log(6, "wifi-net: power set %u (up=%llu ms)", in[2], static_cast<unsigned long long>(nowMs));
+       }
+-      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u (up=%llu ms)", in[2], static_cast<unsigned long long>(nowMs));
+-      if (!gPower) disconnect_user();
+-      nw_wifi_power(gPower); sheng_wifi_wake();
++      // Replaying ON clears Ath12kWifi's pending scan, join and live link.
++      // Read raw state: visible_status hides OFF while a disconnect drains.
++      bool repeat = false;
++      if (wanted && gPower && opd_wifi_radio_ready()) {
++        nw_wifi_status current{};
++        nw_wifi_status_get(&current);
++        repeat = current.state >= NW_STA_IDLE && current.state <= NW_STA_UP;
++      }
++      if (!repeat) {
++        gPower = wanted;
++        if (!gPower) disconnect_user();
++        nw_wifi_power(gPower); sheng_wifi_wake();
++      }
+       post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower);
+       return 0; }
+     case kScanReq: case kScanReqMultiple: {
+--- a/package/wifi/IcelandWifiRuntime.cpp
++++ b/package/wifi/IcelandWifiRuntime.cpp
+@@ -581,6 +581,12 @@
+     sheng_wifi_wake();
+ }
+
++extern "C" bool opd_wifi_radio_ready(void) {
++    // Only suppress duplicate requests after mission mode and outside PCIe reset.
++    return __atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) == 20u &&
++           !__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE);
++}
++
+ extern "C" uint32_t opd_wifi_msi_count(void) {
+     return __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED);
+ }

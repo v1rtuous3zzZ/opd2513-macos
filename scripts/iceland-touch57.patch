@@ -1,0 +1,19 @@
+--- a/package/touch/IcelandTouchProbe.cpp
++++ b/package/touch/IcelandTouchProbe.cpp
+@@ -404,11 +404,13 @@
+                 IOSleep(25);
+             }
+             __atomic_store_n(&gTouchPaused, 0u, __ATOMIC_RELEASE);
+-            // Allow panel/TDDI power rails and DPU timing to settle before SPI recovery.
+-            IOSleep(80);
++            // A second suspend can arrive during panel settling or between attempts.
++            // Finish any in-flight recovery, but do not start another while asleep.
+             for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
++                if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) break;
++                IOSleep(attempt == 0u ? 80 : 150);
++                if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) break;
+                 if (recoverTouch("wake", true)) break;
+-                IOSleep(150);
+             }
+             iceland_tnoise_reset(&tnoise);
+             consecErrs = 0u;

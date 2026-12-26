@@ -307,11 +307,44 @@
 +                .font: NSFont.systemFont(ofSize: fontSize * (isPressedVisual ? 1.12 : 1), weight: isPressedVisual ? .semibold : (isCharacter ? .regular : .medium)),
                  .foregroundColor: textColor,
              ]
-@@ -607,7 +631,11 @@
+@@ -394,4 +418,5 @@
+
+     override func mouseEntered(with event: NSEvent) {
++        cancelDwell()
+         guard dwell.enabled else { return }
+         let timer = Timer(timeInterval: dwell.time, repeats: false) { [weak self] _ in
+@@ -403,4 +428,8 @@
+
+     override func mouseExited(with event: NSEvent) {
++        cancelDwell()
++    }
++
++    func cancelDwell() {
+         dwellTimer?.invalidate()
+         dwellTimer = nil
+@@ -419,5 +448,10 @@
+     override var mouseDownCanMoveWindow: Bool { true }
+
++    func cancelDwell() {
++        buttons.forEach { $0.cancelDwell() }
++    }
++
+     func setSuggestions(_ suggestions: [String]) {
++        cancelDwell()
+         buttons.forEach { $0.removeFromSuperview() }
+         buttons = suggestions.map { suggestion in
+@@ -435,4 +469,5 @@
+
+     @objc private func selected(_ sender: NSButton) {
++        guard sender.superview === self, window?.isVisible == true else { return }
+         onSelect?(sender.title)
+     }
+@@ -607,7 +642,12 @@
      }
 
 +    func cancelTouches() {
 +        keyViews.forEach { $0.cancelPress() }
++        suggestionBar.cancelDwell()
 +    }
 +
      private func layoutKeys() {
@@ -320,6 +353,25 @@
 +        var y = m.padding + m.toolbarHeight
 
          if m.showsCurrentText {
+--- a/Sources/OpenOSK/VariantPopup.swift
++++ b/Sources/OpenOSK/VariantPopup.swift
+@@ -36,7 +36,8 @@
+             view.displayText = variant
+             view.fontSize = metrics.keyFontSize
+-            view.onPress = { [weak self] _ in
++            view.onPress = { [weak self, weak panel] _ in
++                guard let self, let panel, self.panel === panel, panel.isVisible else { return }
++                self.dismiss()
+                 onSelect(variant)
+-                self?.dismiss()
+             }
+             view.frame = NSRect(x: x, y: pad, width: metrics.unit, height: metrics.keyHeight)
+@@ -64,4 +65,5 @@
+
+     func dismiss() {
++        panel?.contentView?.subviews.compactMap { $0 as? KeyView }.forEach { $0.cancelPress() }
+         panel?.orderOut(nil)
+         panel = nil
 --- a/Sources/OpenOSK/FocusWatcher.swift
 +++ b/Sources/OpenOSK/FocusWatcher.swift
 @@ -16,4 +16,5 @@
@@ -418,20 +470,21 @@
 +        if keyboardView == nil { rebuildKeyboardView() }
          if !didPositionPanel {
              positionAtBottomCenter()
-@@ -207,4 +227,5 @@
+@@ -207,5 +227,5 @@
 
      func hidePanel() {
-+        keyboardView?.cancelTouches()
-         variantPopup.dismiss()
+-        variantPopup.dismiss()
++        cancelPendingInput()
          panelWasAutoShown = false
-@@ -226,5 +247,5 @@
+         panel.orderOut(nil)
+@@ -226,5 +246,5 @@
              let origin = NSPoint(x: saved[0], y: saved[1])
              let restoredFrame = NSRect(origin: origin, size: panel.frame.size)
 -            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(restoredFrame) }) {
 +            if NSScreen.screens.contains(where: { $0.visibleFrame.contains(restoredFrame) }) {
                  panel.setFrameOrigin(origin)
                  return
-@@ -240,6 +261,42 @@
+@@ -240,6 +260,41 @@
      }
 
 +    @objc private func tabletTool(_ sender: NSButton) {
@@ -464,8 +517,7 @@
 +
      private func rebuildKeyboardView() {
 -        var metrics = KeyboardMetrics(scale: CGFloat(preferences.scale))
-+        keyboardView?.cancelTouches()
-+        variantPopup.dismiss()
++        cancelPendingInput()
 +        let nominal = KeyboardMetrics(scale: 1).size(for: layout)
 +        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame.size ?? nominal
 +        let scale = min(CGFloat(preferences.scale), (visible.width - 16) / max(1,nominal.width),
@@ -475,7 +527,7 @@
 +        metrics.showsSuggestionBar = preferences.predictionsEnabled
          metrics.showsCurrentText = preferences.showCurrentText
          let dwell = DwellConfiguration(
-@@ -267,5 +324,11 @@
+@@ -267,5 +322,11 @@
 
          let size = metrics.size(for: layout)
 -        let origin = panel.frame.origin
@@ -488,41 +540,76 @@
 +        addToolbar(to: view)
          panel.setContentSize(size)
          panel.contentView = view
-@@ -337,5 +400,5 @@
+@@ -309,6 +370,25 @@
+     // MARK: - Environment observation
+
++    private var inputTargetPID: pid_t?
++
++    private func cancelPendingInput() {
++        keyboardView?.cancelTouches()
++        variantPopup.dismiss()
++    }
++
++    @objc private func workspaceSuspended(_ notification: Notification) {
++        cancelPendingInput()
++    }
++
+     private func observeEnvironment() {
+-        NSWorkspace.shared.notificationCenter.addObserver(
++        let workspace = NSWorkspace.shared
++        inputTargetPID = workspace.frontmostApplication?.processIdentifier
++        // An interrupted touch may never send mouseUp. Stop it before sleep.
++        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
++                     NSWorkspace.sessionDidResignActiveNotification] {
++            workspace.notificationCenter.addObserver(
++                self, selector: #selector(workspaceSuspended(_:)), name: name, object: nil)
++        }
++        workspace.notificationCenter.addObserver(
+             self,
+             selector: #selector(frontmostAppChanged),
+@@ -333,9 +413,13 @@
+         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+             as? NSRunningApplication
++        if let pid = app?.processIdentifier, pid != inputTargetPID {
++            inputTargetPID = pid
++            cancelPendingInput()
++        }
+         let isSelf = app?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+
          if !isSelf {
              activeProfile = profileStore.profile(for: app?.bundleIdentifier)
 -            if applyEffectiveLayout() {
 +            if applyEffectiveLayout() && keyboardView != nil {
                  rebuildKeyboardView()
              }
-@@ -351,4 +414,5 @@
+@@ -351,4 +435,5 @@
 
      @objc private func preferencesChanged(_ notification: Notification) {
 +        loadOptionalData()
          applyEffectiveLayout()
          rebuildKeyboardView()
-@@ -383,5 +447,5 @@
+@@ -383,5 +468,5 @@
          activeProfile = profileStore.profile(
              for: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
 -        if applyEffectiveLayout() {
 +        if applyEffectiveLayout() && keyboardView != nil {
              rebuildKeyboardView()
          }
-@@ -395,5 +459,5 @@
+@@ -395,5 +480,5 @@
 
      private func handleTextFocusChange(_ hasTextFocus: Bool) {
 -        guard preferences.autoShowOnTextFocus else { return }
 +        guard preferences.autoShowOnTextFocus && KeyInjector.isTrusted() else { return }
          if hasTextFocus {
              if !isPanelVisible {
-@@ -426,5 +490,5 @@
+@@ -426,5 +511,5 @@
 
      private func refreshKeyCaps() {
 -        keyboardView.updateKeyCaps(
 +        keyboardView?.updateKeyCaps(
              shifted: isActive(.shift),
              alted: isActive(.option),
-@@ -456,5 +520,11 @@
+@@ -456,5 +541,11 @@
 
          case .macro(let macro):
 -            runMacro(macro)
@@ -535,7 +622,7 @@
 +            }
 
          case .media(let media):
-@@ -504,4 +574,19 @@
+@@ -504,4 +595,19 @@
          }
 
 +        // Let the active IME compose ASCII letters and consume candidate numbers.
@@ -555,14 +642,14 @@
 +        }
          guard var output = key.output(shifted: shifted, alted: alted) else { return }
 
-@@ -536,5 +621,5 @@
+@@ -536,5 +642,5 @@
              injector.pressKey(special.keyCode, flags: flags)
              let line = tracker.submittedLine()
 -            if terminalMode {
 +            if terminalMode && preferences.terminalCompletionsEnabled && preferences.learningEnabled {
                  recordCommandUsage(fromLine: line)
              }
-@@ -635,4 +720,5 @@
+@@ -635,4 +741,5 @@
 
      private func updateSuggestions() {
 +        guard keyboardView != nil, preferences.predictionsEnabled || preferences.showCurrentText else { return }

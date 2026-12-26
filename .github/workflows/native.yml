@@ -78,8 +78,7 @@ jobs:
           python3 -B scripts/test-txpower52.py
           python3 -B scripts/monitor/test-link52.py
           bash -n scripts/desktop/wake51.sh
-          # V53 is dispatched manually on v53-desktop. Do not start a second
-          # keyboard agent or attempt to grant Accessibility on the runner.
+          # Build and check the keyboard without activating an input agent on the runner.
           install_root="$RUNNER_TEMP/osk/install/Library"
           python3 -B scripts/desktop/openosk53.py "$RUNNER_TEMP/openosk53" \
             --job "$install_root/LaunchAgents/org.erhai.osk.plist"
@@ -154,6 +153,7 @@ jobs:
           python3 -B "$GITHUB_WORKSPACE/scripts/monitor/test-input-thermal.py" ../UniXNU-iceland
           python3 -B "$GITHUB_WORKSPACE/scripts/test-integrated.py" ../UniXNU-iceland
           python3 -B "$GITHUB_WORKSPACE/scripts/test-storage52.py" ../UniXNU-iceland
+          python3 -B "$GITHUB_WORKSPACE/scripts/test-touch57.py" ../UniXNU-iceland
       - name: Compile Wi-Fi sources
         if: ${{ !inputs.desktop_only }}
         run: bash scripts/build-wifi.sh "$RUNNER_TEMP"

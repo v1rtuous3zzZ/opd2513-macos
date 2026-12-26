@@ -1,0 +1,64 @@
+--- a/package/power/IcelandSleep.cpp
++++ b/package/power/IcelandSleep.cpp
+@@ -213,6 +213,8 @@
+         break;
+     }
+     case kIOMessageSystemWillSleep: {
++        // A cancelled sleep may send power-on notifications before sleepPrepare runs.
++        gWakeSource = WakeNone;
+         iceland_sleep_stats[6] = iceland_sleep_stats[6] + 1;
+         const bool pwrArmed = iceland_buttons_irq_ready && iceland_buttons_irq_ready();
+         iceland_power_log("[sleep] entering system sleep (power_irq=%s tlmm_mask=%u)\n",
+--- a/package/adreno840/IcelandGpuPower.cpp
++++ b/package/adreno840/IcelandGpuPower.cpp
+@@ -62,5 +62,6 @@
+ extern uint64_t (*native_adreno_vm_now_us)(void);
+ extern void native_adreno_gpu_interrupt(uint32_t status);
+ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
++extern bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail);
+ volatile uint64_t native_adreno_fence_phys = 0;
+ }
+@@ -1040,7 +1041,8 @@
+         lastBusy = busy;
+         lastT = t;
+         const uint32_t submitted = gRing.lastSubmitted();
+-        if (submitted != lastSubmitted) {
++        const bool newSubmission = submitted != lastSubmitted;
++        if (newSubmission) {
+             if (lastSubmitT) {
+                 absolutetime_to_nanoseconds(t - lastSubmitT, &sinceSubmit);
+                 if (sinceSubmit <= 45ull * NSEC_PER_MSEC) {
+@@ -1055,8 +1057,23 @@
+             lastSubmitT = t;
+             lastSubmitted = submitted;
+         }
+-        const bool pending = int32_t(submitted - gRing.completedFence()) > 0;
+-        const bool active = (busyNs * 100ull >= ns * 2ull) || pending;
++        const bool dark = iceland_panel_dark();
++        const bool busyNow = busyNs * 100ull >= ns * 2ull;
++        bool pending = int32_t(submitted - gRing.completedFence()) > 0;
++        if (dark && !busyNow && !newSubmission) {
++            // Async retirement can leave the wait() cache behind. Only the
++            // unchanging, fully retired single ring can override a pending vote.
++            if (pending && submitted) {
++                uint32_t issued = 0, retired = 0, detail[3] = {};
++                if (native_adreno_fences_detail(&issued, &retired, detail) &&
++                    issued == submitted && retired == submitted && detail[0] == submitted &&
++                    gRing.lastSubmitted() == submitted) {
++                    pending = false;
++                }
++            }
++            if (!pending) wakeUntil = 0;
++        }
++        const bool active = busyNow || pending;
+         const uint32_t busyPct = static_cast<uint32_t>((busyNs * 100ull) / ns);
+         const uint32_t clampedBusy = busyPct > 100u ? 100u : busyPct;
+         // Smooth GPU busy % with fast EWMA (alpha=1/4) so 1s UI polling doesn't flicker between 0% and 100%
+@@ -1064,7 +1081,6 @@
+         gBusySmoothQ4 = (gBusySmoothQ4 * 3u + (clampedBusy << 4)) >> 2;
+         const uint32_t smoothBusy = (gBusySmoothQ4 + 8u) >> 4;
+         __atomic_store_n(&gGpuLiveBusyPct, smoothBusy, __ATOMIC_RELEASE);
+-        const bool dark = iceland_panel_dark();
+         const bool uiBurstActive = !dark && (t < uiBurstUntil);
+         // Keep CPU clusters boosted during continuous window drag/compositing (works for mouse, trackpad & touch)
+         // or genuinely sustained GPU workloads, while staying silent on 1 Hz idle ticks.
