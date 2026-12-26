@@ -23,6 +23,7 @@
 !/scripts/test-buttons.cpp
 !/scripts/desktop/button-agent.cpp
 !/overlays/UniXNU-iceland/package/power/OpdButtons.h
+!/overlays/UniXNU-iceland/package/power/IcelandSmcProtocol.h
 !/overlays/**/*.patch
 !/overlays/**/*.cpp
 !/overlays/**/*.py

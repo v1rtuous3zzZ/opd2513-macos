@@ -32,3 +32,150 @@
        u8 bytes[64]; struct nw_control_builder b;
        if (!nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_POWER_REQUEST, 0) &&
            !nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, power_enabled)) nw_cfg80211_event_send(&b);
+diff --git a/tools/apply-ath12k-patches.py b/tools/apply-ath12k-patches.py
+index e5bacd9..b377c5e 100644
+--- a/tools/apply-ath12k-patches.py
++++ b/tools/apply-ath12k-patches.py
+@@ -10,7 +10,10 @@ tree = root / "out/ath12k-src"
+ subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
+ records = []
+ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
+-           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"])]
++           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
++           ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"]),
++           ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
++           ("ath12k-fast-scan-no-11d.patch", ["mac.c", "wmi.c"])]
+ for name, targets in patches:
+     patch = root / "tools/patches" / name
+     inputs = {}
+diff --git a/tools/patches/ath12k-dp-bank-profile-null.patch b/tools/patches/ath12k-dp-bank-profile-null.patch
+new file mode 100644
+index 0000000..680b76a
+--- /dev/null
++++ b/tools/patches/ath12k-dp-bank-profile-null.patch
+@@ -0,0 +1,42 @@
++--- a/dp.c
+++++ b/dp.c
++@@ -346,6 +346,10 @@
++ 	bank_config = ath12k_dp_arch_tx_get_vdev_bank_config(dp, arvif);
++
++ 	spin_lock_bh(&dp->tx_bank_lock);
+++	if (!dp->bank_profiles) {
+++		spin_unlock_bh(&dp->tx_bank_lock);
+++		return DP_INVALID_BANK_ID;
+++	}
++ 	/* TODO: implement using idr kernel framework*/
++ 	for (i = 0; i < dp->num_bank_profiles; i++) {
++ 		if (dp->bank_profiles[i].is_configured &&
++@@ -387,8 +391,13 @@
++
++ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
++ {
+++	if (!dp)
+++		return;
+++
++ 	spin_lock_bh(&dp->tx_bank_lock);
++-	dp->bank_profiles[bank_id].num_users--;
+++	if (dp->bank_profiles && bank_id < dp->num_bank_profiles &&
+++	    dp->bank_profiles[bank_id].num_users)
+++		dp->bank_profiles[bank_id].num_users--;
++ 	spin_unlock_bh(&dp->tx_bank_lock);
++ }
++
++@@ -396,8 +405,13 @@
++ {
++ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++
+++	if (!dp->bank_profiles)
+++		return;
+++	spin_lock_bh(&dp->tx_bank_lock);
++ 	kfree(dp->bank_profiles);
++ 	dp->bank_profiles = NULL;
+++	dp->num_bank_profiles = 0;
+++	spin_unlock_bh(&dp->tx_bank_lock);
++ }
++
++ static int ath12k_dp_init_bank_profiles(struct ath12k_base *ab)
+diff --git a/tools/patches/ath12k-dp-peer-id-zero.patch b/tools/patches/ath12k-dp-peer-id-zero.patch
+new file mode 100644
+index 0000000..3748eff
+--- /dev/null
++++ b/tools/patches/ath12k-dp-peer-id-zero.patch
+@@ -0,0 +1,11 @@
++--- a/dp_peer.c
+++++ b/dp_peer.c
++@@ -419,7 +419,7 @@
++ 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
++ 			 "ath12k dp peer find by peerid index called without rcu lock");
++
++-	if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)
+++	if (peer_id >= ATH12K_DP_PEER_ID_INVALID)
++ 		return NULL;
++
++ 	index = ath12k_dp_peer_get_peerid_index(dp, peer_id);
+diff --git a/tools/patches/ath12k-fast-scan-no-11d.patch b/tools/patches/ath12k-fast-scan-no-11d.patch
+new file mode 100644
+index 0000000..c1e4b36
+--- /dev/null
++++ b/tools/patches/ath12k-fast-scan-no-11d.patch
+@@ -0,0 +1,60 @@
++--- a/mac.c
+++++ b/mac.c
++@@ -5329,7 +5329,7 @@
++ 	if (ret)
++ 		return ret;
++
++-	ret = wait_for_completion_timeout(&ar->scan.started, 1 * HZ);
+++	ret = wait_for_completion_timeout(&ar->scan.started, 3 * HZ);
++ 	if (ret == 0) {
++ 		ret = ath12k_scan_stop(ar);
++ 		if (ret)
++@@ -5681,7 +5681,7 @@
++ 		kfree(arg);
++ 	}
++
++-	if (ar->state_11d == ATH12K_11D_PREPARING &&
+++	if (0 && !ret && ar->state_11d == ATH12K_11D_PREPARING &&
++ 	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
++ 	    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)
++ 		ath12k_mac_11d_scan_start(ar, arvif->vdev_id);
++@@ -10082,6 +10082,9 @@
++
++ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++
+++	/* Disabled: world regdb is preloaded and per-scan 11D offload
+++	 * added a 4.88 s all-band stall to every scan. */
+++	goto fin;
++ 	if (ar->regdom_set_by_user)
++ 		goto fin;
++
++@@ -10380,7 +10383,7 @@
++ 			goto err_peer_del;
++ 		}
++
++-		if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
+++		if (0 && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
++ 		    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
++ 		    ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
++ 			reinit_completion(&ar->completed_11d_scan);
++--- a/wmi.c
+++++ b/wmi.c
++@@ -2461,13 +2461,14 @@
++ 	/* setup commonly used values */
++ 	arg->scan_req_id = 1;
++ 	arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
++-	arg->dwell_time_active = 50;
+++	arg->dwell_time_active = 30;
++ 	arg->dwell_time_active_2g = 0;
++-	arg->dwell_time_passive = 150;
+++	arg->dwell_time_passive = 105;
++ 	arg->dwell_time_active_6g = 70;
++ 	arg->dwell_time_passive_6g = 70;
++-	arg->min_rest_time = 50;
++-	arg->max_rest_time = 500;
+++	arg->min_rest_time = 25;
+++	arg->max_rest_time = 100;
+++	arg->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;
++ 	arg->repeat_probe_time = 0;
++ 	arg->probe_spacing_time = 0;
++ 	arg->idle_time = 0;

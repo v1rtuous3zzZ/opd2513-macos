@@ -38,17 +38,19 @@ def check(trace, code, msg):
     passed += 1
 
 
-check([row(p=699)],0,'OBSERVE')
-check([row(p=700)],0,'WARN')
-check([row(m=799)],0,'WARN')
-check([row(m=800)],2,'STOP peak')
-check([row(p=800)],2,'STOP peak')
-check([row(g=800)],2,'STOP peak')
-check([row(b=3899)],0,'OBSERVE')
-check([row(b=3900)],2,'STOP battery')
-check([row(t,g=750) for t in [0,1,2,3,4,4.99]],0,'WARN')
-check([row(t,g=750) for t in range(6)],2,'STOP sustained')
-check([row(t,p=749 if t==3 else 751) for t in range(7)],0,'WARN')
+for sensor in ('m','p','g'):
+    for temp,code,state in ((749,0,'OBSERVE'), (750,0,'WARN'), (879,0,'WARN'), (880,2,'STOP peak')):
+        check([row(**{sensor:temp})],code,state)
+check([row(b=3999)],0,'OBSERVE')
+check([row(b=4000)],2,'STOP battery')
+check([row(t,g=820) for t in [0,1,2,3,4,4.999]],0,'WARN')
+check([row(t,g=820) for t in range(6)],2,'STOP sustained')
+for hold in (800,810,819):
+    check([row(t,p=hold) for t in range(7)],0,'WARN')
+    check([row(m=820)] + [row(t,p=hold) for t in range(1,6)],2,'STOP sustained')
+# A dip below 80 clears the timer. The hold band cannot restart it.
+check([row(t,p=temp) for t,temp in enumerate((820,819,799,800,819,820,810,810,810,810,810))],
+      2,'STOP sustained')
 check([row(0),row(2.5)],None,'interrupted')
 check([row(vb=0)],None,'battery temperature unavailable')
 check([row(alert=1)],2,'STOP system')

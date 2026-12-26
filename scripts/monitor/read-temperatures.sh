@@ -39,7 +39,8 @@ while (1) {
     die "battery temperature unavailable\n" unless $vb==1 && $b>0 && $b<=9000;
     my $peak = $m>$p ? $m : $p;
     $peak=$g if $g>$peak;
-    if ($peak>=750) { $since //= $ts } else { undef $since }
+    $since //= $ts if $peak>=820;
+    undef $since if $peak<800;
     my $held = defined($since) ? $ts-$since : 0;
     my ($warning) = $pm =~ /Thermal Warning Level\s*=\s*(\d+)/;
     my ($speed) = $pm =~ /CPU_Speed_Limit\s*=\s*(\d+)/;
@@ -47,10 +48,10 @@ while (1) {
     my ($gpu_limit) = $pm =~ /GPU_Speed_Limit\s*=\s*(\d+)/;
     my ($perf) = $pm =~ /Performance Warning Level\s*=\s*(\d+)/;
     die "thermal limits unavailable\n" unless defined $warning && defined $speed && defined $sched;
-    my $stop = $b>=3900 ? 'battery' : $peak>=800 ? 'peak' : $held>=5000 ? 'sustained' :
+    my $stop = $b>=4000 ? 'battery' : $peak>=880 ? 'peak' : $held>=5000 ? 'sustained' :
                $warning || $perf || $speed<100 || $sched<100 ||
                (defined $gpu_limit && $gpu_limit<100) ? 'system' : '';
-    my $state = $stop ? "STOP $stop" : $peak>=700 ? 'WARN' : 'OBSERVE';
+    my $state = $stop ? "STOP $stop" : $peak>=750 ? 'WARN' : 'OBSERVE';
     printf "%.2fs M %.1f P %.1f GPU %.1f batt %.2f C TSENS=%d BATTMGR=%d %s\n",
         $now-$start,$m/10,$p/10,$g/10,$b/100,$ts,$bt,$state;
     exit 2 if $stop;

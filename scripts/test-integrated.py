@@ -76,7 +76,13 @@ align = post_image('vm-align-user-va-16k')
 assert 'vm_map_is_64bit(map)' in align and '!vm_kernel_map_is_kernel(map)' in align
 assert 'mask |= SIXTEENK_PAGE_MASK' in align and 'dyld_mask |= SIXTEENK_PAGE_MASK' in align
 assert 'vm_map_store_find_space_random(map, range, size, mask, rsv)' in align
-assert 'aslr_page_offset <<= aslr_shift' in align and 'slide <<= aslr_shift' in align
+for target, slots in (('aslr_page_offset', 'max_aslr_slots'),
+                      ('dyld_aslr_page_offset', 'max_dyld_slots'), ('slide', 'max_loader_slots')):
+    expr = ' '.join(span(align, f'{target} = {slots}', ';').split())
+    assert expr == (f'{target} = {slots} > 1 ? ((random() % ({slots} - 1)) + 1) << aslr_shift : '
+                    f'({slots} == 1 ? 1ULL << aslr_shift : 0)')
+assert 'range.max_address - min_addr < size' in align
+assert '(span == 0) ? 0 : (early_random() % (span + 1))' in align
 darwin = post_image('darwin26-pipe2-clofork')
 assert 'copyout(' not in darwin and 'F_DUPFD_CLOFORK' in darwin
 assert 'AT_UNIQUE' not in darwin and 'FSOPT_RESOLVE_BENEATH' in darwin
@@ -136,7 +142,9 @@ assert priv_post == (
 )
 reserve = post_image('vm-4k-reserve-and-shared-cache')
 assert '((PAGE_SHIFT == 12) ? 512 : 128)' in reserve
-assert 'local_fault = *fault_info;' in reserve and 'buffer, &window_fault' in reserve
+assert 'local_fault = *fault_info;' in reserve and '&error_code, FALSE, &local_fault, NULL' in reserve
+assert 'local_fault.lo_offset = backing_offset;' in reserve
+assert 'local_fault.hi_offset = backing_offset + PAGE_SIZE;' in reserve
 assert 'kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING' in reserve
 assert 'int shared_region_unnest_logging = 0;' in reserve
 
@@ -659,7 +667,7 @@ uint64_t place(uint64_t lo,uint64_t hi,uint64_t size,uint64_t mask,uint64_t seed
     auto early_random=[&](){return seed;};
 ''' + span(align, 'vm_map_offset_t min_addr;', 'assert(VM_MAP_PAGE_ALIGNED') + r'''
     uint64_t address;
-''' + span(align, 'address = (min_addr', 'slot = vm_map_store_lookup') + r'''
+''' + span(align, 'vm_map_offset_t offset = (span', 'slot = vm_map_store_lookup') + r'''
     return address;
 }
 constexpr int ID_AA64ISAR0_EL1_AES_MASK=0xf0,ID_AA64ISAR0_EL1_AES_EN=0x10,
@@ -738,6 +746,7 @@ void run(){
     for(auto mask:{0x3fffu,0xffffu}){
         assert(!place(UINT64_MAX-10,UINT64_MAX,4096,mask,0));
         assert(!place(0x1001,0x4000,4096,mask,0));
+        assert(place(0x1001,mask+1+4096,4096,mask,42)==mask+1);
         for(unsigned seed=0;seed<1000000;seed+=4093){
             auto va=place(0x1001,0x100000,4096,mask,seed);
             assert(va>=0x1001 && va+4096<=0x100000 && !(va & mask));
@@ -867,3 +876,146 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-I', suite['AES_DIR'], '-x', 'c++', '-', '-o', out, *libs],
                    input=main, text=True, check=True)
     subprocess.run([out], timeout=12, check=True)
+
+
+# V50 board integration and user-client ABI.
+power = pkg / 'power'
+bridge = (power / 'IcelandSmcBridge.cpp').read_text()
+for token in ('#include "IcelandSmcProtocol.h"', 'task_get_platform_binary(task)',
+              'com.apple.private.iokit.soc-limit', 'com.apple.private.applesmc.user-access',
+              'IcelandSmc::openStatus(type, platform,', 'gCharge.call(selector, *args)',
+              'service->attach(platform)', 'service->registerService()'):
+    assert token in bridge, token
+build = (power / 'build_power.py').read_text()
+assert "compile_cpp(power_dir / 'IcelandSmcBridge.cpp', smc_o, inc_flags)" in build
+assert "make_late(objcopy, smc_o, smc_late, 'IcelandSmcBridge.cpp')" in build
+assert 'smc_late' in span(build, 'objs = [', ']')
+assert 'iceland_smc_publish(platform);' in (power / 'IcelandThermalLevel.cpp').read_text()
+
+wake = span(sleep, 'IOReturn sleepWakeInterest(', 'iceland_wifi_net_sleep(false)')
+assert 'iceland_backlight_sleep(false)' in wake and 'iceland_touch_sleep(false)' in wake
+hardware = span(panel, 'bool applyHardwareLevel(', 'class IcelandBacklight')
+assert 'verify = force || shown == 0u || gLastShown <= 0' in hardware
+retry = span(hardware, 'for (unsigned attempt = 0; !icOk && attempt <= 3u;', 'if (!icOk || !verify) continue;')
+assert 'if (attempt) setupBusPins(kBuses[i]);' in retry
+for reg in ('kRegBrtLsb', 'kRegBrtMsb', 'kRegBlEnable'):
+    assert f'ktzWriteReg(kBuses[i], {reg},' in retry
+    assert f'ktzReadReg(kBuses[i], {reg},' in hardware
+assert 'icOk = rbOk && rbLvl == shown && (rbEn & 1u) == en;' in hardware
+assert 'wakeTimer = IOTimerEventSource::timerEventSource(this, &IcelandBacklight::wakeFired)' in panel
+fired = span(panel, 'static void wakeFired(', 'static void fadeStep(')
+assert 'gDisplayOff' not in fired and 'self->applyCurrentChecked(true)' in fired
+failure = fired.split('else if (__atomic_load_n(&gWakeHwRetries, __ATOMIC_ACQUIRE) < 4u) {')[1].split('}')[0]
+assert '__atomic_add_fetch(&gWakeHwRetries, 1u,' in failure and 'sender->setTimeoutMS(' in failure
+
+rx = span(wifi, 'void flush_rx() {', '\n}')
+assert 'skywalk = (ifnet_capabilities_supported(gIf) & IFCAP_SKYWALK) != 0' in rx
+assert 'error = ifnet_input(gIf, packets, skywalk ? nullptr : &inc)' in rx
+assert 'if (skywalk && !error) ifnet_stat_increment_in(gIf, count, bytes, 0)' in rx
+ath = Path(__file__).with_name('ath12k-power.patch').read_text()
+for name, targets in [('dp-peer-id-zero', '"dp_peer.c"'), ('dp-bank-profile-null', '"dp.c"'),
+                      ('fast-scan-no-11d', '"mac.c", "wmi.c"')]:
+    filename = f'ath12k-{name}.patch'
+    assert f'("{filename}", [{targets}])' in ath and f'+++ b/tools/patches/{filename}' in ath
+
+smc = r'''
+#include "IcelandSmcProtocol.h"
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+using namespace IcelandSmc;
+static_assert(sizeof(SmcKeyData) == 0x50);
+static_assert(offsetof(SmcKeyData, keyInfoSize) == 0x1c && offsetof(SmcKeyData, result) == 0x28);
+static_assert(offsetof(SmcKeyData, data8) == 0x2a && offsetof(SmcKeyData, bytes) == 0x30);
+
+struct Args {
+    unsigned scalarInputCount, scalarOutputCount;
+    bool structureInputDescriptor, structureOutputDescriptor;
+    unsigned structureInputSize, structureOutputSize;
+    const void *structureInput;
+    void *structureOutput;
+};
+
+int main() {
+    for (unsigned type : {0u, 1u, 2u, UINT32_MAX})
+        for (unsigned flags = 0; flags < 8; ++flags)
+            assert(openStatus(type, flags & 1, flags & 2, flags & 4) ==
+                   (type >= 2 ? Status::Unsupported : flags == 7 ? Status::Ok : Status::NotPrivileged));
+
+    ChargeState state;
+    Args empty{};
+    assert(state.call(3, empty) == Status::Unsupported);
+    for (unsigned sel : {0u, 1u, 2u}) {
+        assert(state.call(sel, empty) == (sel == 2 ? Status::BadArgument : Status::Ok));
+        for (unsigned n = 0; n < 6; ++n) {
+            Args bad{n == 0, n == 1, n == 2, n == 3, n == 4, n == 5, nullptr, nullptr};
+            assert(state.call(sel, bad) == Status::BadArgument);
+        }
+    }
+
+    struct Buffer { SmcKeyData key; uint8_t tail[0xa8 - 0x50]; } input{}, output{};
+    auto &in = input.key;
+    const auto &out = output.key;
+    in.data8 = 8;
+    for (unsigned size : {0x4fu, 0x50u, 0x51u, 0xa8u, 0xa9u}) {
+        Args args{0, 0, false, false, size, size, &input, &output};
+        if (size != 0x50 && size != 0xa8) {
+            assert(state.call(2, args) == Status::BadArgument);
+            continue;
+        }
+        auto bad = args;
+        bad.structureOutputSize = size == 0x50 ? 0xa8 : 0x50;
+        assert(state.call(2, bad) == Status::BadArgument);
+        bad = args;
+        bad.structureOutput = nullptr;
+        assert(state.call(2, bad) == Status::BadArgument);
+        bad = args;
+        bad.structureInput = nullptr;
+        assert(state.call(2, bad) == Status::BadArgument);
+
+        auto call = [&](unsigned cmd, unsigned result = 0) {
+            in.data8 = cmd;
+            memset(&output, 0xa5, sizeof(output));
+            assert(state.call(2, args) == Status::Ok && args.structureOutputSize == size);
+            assert(out.result == result && out.data8 == cmd);
+            for (auto byte : output.tail) assert(byte == (size == 0x50 ? 0xa5 : 0));
+        };
+        in = {};
+        in.data32 = UINT32_MAX;
+        call(8, 0xb8);
+        for (unsigned cmd : {5, 6, 9}) call(cmd, 0x84);
+        in.key = 0x43484c53;
+        call(8, 0xb8);
+        call(9);
+        assert(out.key == in.key && out.keyInfoSize == 2 && out.keyInfoType == 0x75693136 &&
+               out.keyInfoAttr == 0xd0);
+        in.keyInfoSize = 1;
+        for (unsigned cmd : {5, 6}) {
+            in.data8 = cmd;
+            assert(state.call(2, args) == Status::BadArgument);
+        }
+        in.keyInfoSize = 2;
+        unsigned expected = 100, high = 0;
+        for (unsigned limit = 0; limit <= 255; ++limit) {
+            in.bytes[0] = limit;
+            in.bytes[1] = limit + 1;
+            if (!limit || (limit >= 50 && limit <= 100)) {
+                call(6);
+                expected = limit ? limit : 100;
+                high = limit + 1;
+            } else {
+                in.data8 = 6;
+                assert(state.call(2, args) == Status::BadArgument);
+            }
+            call(5);
+            assert(out.keyInfoSize == 2 && out.bytes[0] == expected && out.bytes[1] == high);
+        }
+    }
+    puts("PASS: V50 SMC access, ABI, selectors and all CHLS limits in both layouts");
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    binary = Path(tmp) / 'smc'
+    subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-I', power, '-x', 'c++', '-', '-o', binary], input=smc, text=True, check=True)
+    subprocess.run([binary], check=True)

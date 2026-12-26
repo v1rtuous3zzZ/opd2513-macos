@@ -17,18 +17,20 @@
  		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
  		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
  
- 		aslr_page_offset = random();
+-		aslr_page_offset = random();
 -		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
 -		aslr_page_offset <<= vm_map_page_shift(map);
-+		aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
-+		aslr_page_offset <<= aslr_shift;
++		aslr_page_offset = max_aslr_slots > 1 ?
++		    ((random() % (max_aslr_slots - 1)) + 1) << aslr_shift :
++		    (max_aslr_slots == 1 ? 1ULL << aslr_shift : 0);
  
- 		dyld_aslr_page_offset = random();
+-		dyld_aslr_page_offset = random();
 -		dyld_aslr_page_offset = (dyld_aslr_page_offset %
 -		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
 -		dyld_aslr_page_offset <<= vm_map_page_shift(map);
-+		dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
-+		dyld_aslr_page_offset <<= aslr_shift;
++		dyld_aslr_page_offset = max_dyld_slots > 1 ?
++		    ((random() % (max_dyld_slots - 1)) + 1) << aslr_shift :
++		    (max_dyld_slots == 1 ? 1ULL << aslr_shift : 0);
  
  		aslr_page_offset += aslr_section_offset;
  	}
@@ -60,11 +62,12 @@
 +		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
 +		uint64_t max_loader_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
 +
- 		slide = random();
+-		slide = random();
 -		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
 -		slide <<= vm_map_page_shift(map);
-+		slide = (slide % (max_loader_slots - 1)) + 1;
-+		slide <<= aslr_shift;
++		slide = max_loader_slots > 1 ?
++		    ((random() % (max_loader_slots - 1)) + 1) << aslr_shift :
++		    (max_loader_slots == 1 ? 1ULL << aslr_shift : 0);
  	}
  
  	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
@@ -107,7 +110,7 @@
  	 * Validate range_id from flags and get associated range
 --- a/osfmk/vm/vm_map_store.c
 +++ b/osfmk/vm/vm_map_store.c
-@@ -1650,13 +1650,21 @@
+@@ -1650,13 +1650,22 @@
  	vm_map_t                map,
  	struct mach_vm_range    range,
  	vm_map_size_t           size,
@@ -124,26 +127,28 @@
  	}
 +	min_addr &= ~mask;
 +	if (min_addr >= range.max_address ||
-+	    range.max_address - min_addr <= size) {
++	    range.max_address - min_addr < size) {
 +		return KERN_NO_SPACE;
 +	}
 +
 +	vm_map_size_t total_size = range.max_address - min_addr;
++	vm_map_size_t span = total_size - size;
  
  	assert(VM_MAP_PAGE_ALIGNED(size, VM_MAP_PAGE_MASK(map)));
  
-@@ -1664,9 +1672,7 @@
+@@ -1664,9 +1673,8 @@
  		vm_map_offset_t address = 0;
  		vms_slot_t      slot;
  
 -		address = vm_map_trunc_page(range.min_address +
 -		    (early_random() % (total_size - size)),
 -		    VM_MAP_PAGE_MASK(map));
-+		address = (min_addr + (early_random() % (total_size - size))) & ~mask;
++		vm_map_offset_t offset = (span == 0) ? 0 : (early_random() % (span + 1));
++		address = (min_addr + offset) & ~mask;
  
  		slot = vm_map_store_lookup(map, address);
  		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
-@@ -1693,7 +1699,7 @@
+@@ -1693,7 +1701,7 @@
  	mask |= VM_MAP_PAGE_MASK(map);
  
  	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {

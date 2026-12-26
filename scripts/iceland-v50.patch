@@ -1,0 +1,237 @@
+diff --git a/package/power/IcelandBacklight.cpp b/package/power/IcelandBacklight.cpp
+index 9a41d1a..d51cd2d 100644
+--- a/package/power/IcelandBacklight.cpp
++++ b/package/power/IcelandBacklight.cpp
+@@ -111,6 +111,7 @@ volatile uint32_t gSystemAsleep = 0;
+ volatile uint32_t gDisplayOff = 0;
+ volatile uint32_t gClamshellDark = 0;
+ volatile uint32_t gWaking = 0;
++volatile uint32_t gWakeHwRetries = 0;
+ volatile uint32_t gWakeFrames = 0;
+ volatile uint64_t gWakeAt = 0;
+ volatile uint32_t gCurrentLevel = kDefaultLevel;
+@@ -256,11 +257,12 @@ uint32_t shownFrames(bool &counted) {
+ bool applyHardwareLevel(uint32_t requested, bool force) {
+     if (!gTlmmVa || !gBusLock) return false;
+     if (requested > kMaxLevel) requested = kMaxLevel;
++    IOLockLock(gBusLock);
+     const bool dark = iceland_panel_dark();
+     const uint32_t shown = dark ? 0u : requested;
+
+-    IOLockLock(gBusLock);
+-    if (!force && gLastShown == (int32_t)shown) {
++    const bool verify = force || shown == 0u || gLastShown <= 0 || gWriteCount < 4u;
++    if (!verify && gLastShown == (int32_t)shown) {
+         IOLockUnlock(gBusLock);
+         return true;
+     }
+@@ -270,26 +272,28 @@ bool applyHardwareLevel(uint32_t requested, bool force) {
+     const uint8_t en = shown ? 0x01u : 0x00u;
+     for (unsigned i = 0; i < 2u; ++i) {
+         if (!gIcUsable[i]) continue;
+-        bool icOk = ktzWriteReg(kBuses[i], kRegBrtLsb, lsb) &&
+-                    ktzWriteReg(kBuses[i], kRegBrtMsb, msb) &&
+-                    ktzWriteReg(kBuses[i], kRegBlEnable, en);
+-        if (icOk && gWriteCount < 4u) {
++        bool icOk = false;
++        for (unsigned attempt = 0; !icOk && attempt <= 3u; ++attempt) {
++            if (attempt) setupBusPins(kBuses[i]);
++            icOk = ktzWriteReg(kBuses[i], kRegBrtLsb, lsb) &&
++                   ktzWriteReg(kBuses[i], kRegBrtMsb, msb) &&
++                   ktzWriteReg(kBuses[i], kRegBlEnable, en);
++            if (!icOk || !verify) continue;
+             uint8_t rbLsb = 0, rbMsb = 0, rbEn = 0;
+-            bool rbOk = ktzReadReg(kBuses[i], kRegBrtLsb, &rbLsb) &&
+-                        ktzReadReg(kBuses[i], kRegBrtMsb, &rbMsb) &&
+-                        ktzReadReg(kBuses[i], kRegBlEnable, &rbEn);
+-            uint32_t rbLvl = ((uint32_t)rbMsb << 4) | (rbLsb & 0x0fu);
+-            if (!rbOk || rbLvl != shown || (rbEn & 1u) != en) {
+-                icOk = ktzWriteReg(kBuses[i], kRegBrtLsb, lsb) &&
+-                       ktzWriteReg(kBuses[i], kRegBrtMsb, msb) &&
+-                       ktzWriteReg(kBuses[i], kRegBlEnable, en);
+-            }
++            const bool rbOk = ktzReadReg(kBuses[i], kRegBrtLsb, &rbLsb) &&
++                              ktzReadReg(kBuses[i], kRegBrtMsb, &rbMsb) &&
++                              ktzReadReg(kBuses[i], kRegBlEnable, &rbEn);
++            const uint32_t rbLvl = ((uint32_t)rbMsb << 4) | (rbLsb & 0x0fu);
++            icOk = rbOk && rbLvl == shown && (rbEn & 1u) == en;
+         }
+         ok &= icOk;
+     }
+     gWriteCount++;
+     if (ok) gLastShown = (int32_t)shown;
+-    else gWriteErrors++;
++    else {
++        gLastShown = -1; // A partial write invalidates the cached level.
++        gWriteErrors++;
++    }
+     IOLockUnlock(gBusLock);
+     return ok;
+ }
+@@ -309,10 +313,10 @@ class IcelandBacklight : public IOService {
+
+     static uint64_t nowAbs() { return mach_absolute_time(); }
+
+-    void applyCurrent(bool force = false) {
++    bool applyCurrentChecked(bool force = false) {
+         if (level > 0u) lastLitLevel = level;
+         __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
+-        (void)applyHardwareLevel(level, force);
++        return applyHardwareLevel(level, force);
+     }
+
+     static void reqFired(OSObject *owner, IOTimerEventSource *) {
+@@ -325,7 +329,7 @@ class IcelandBacklight : public IOService {
+     static void powerFired(OSObject *owner, IOTimerEventSource *) {
+         IcelandBacklight *self = static_cast<IcelandBacklight *>(owner);
+         if (!self || !self->published) return;
+-        self->applyCurrent(true);
++        self->applyCurrentChecked(true);
+     }
+
+     static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
+@@ -343,7 +347,6 @@ class IcelandBacklight : public IOService {
+         }
+         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+-        __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+         if (self->level == 0u) {
+             self->level = self->from = self->to = (self->lastLitLevel > 0u) ? self->lastLitLevel : kDefaultLevel;
+             self->publishParams(self->level);
+@@ -351,7 +354,14 @@ class IcelandBacklight : public IOService {
+         iceland_power_log("[backlight] wake restore after %llu ms (%u new frames%s) -> level=%u\n",
+                           (unsigned long long)ms, frames - baseFrames,
+                           counted ? "" : ", blind timeout", self->level);
+-        if (self->published) self->applyCurrent(true);
++        const bool ok = self->published ? self->applyCurrentChecked(true) : true;
++        if (ok) {
++            __atomic_store_n(&gWakeHwRetries, 0u, __ATOMIC_RELEASE);
++        } else if (__atomic_load_n(&gWakeHwRetries, __ATOMIC_ACQUIRE) < 4u) {
++            __atomic_add_fetch(&gWakeHwRetries, 1u, __ATOMIC_ACQ_REL);
++            __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
++            sender->setTimeoutMS(25);
++        }
+     }
+
+     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
+@@ -365,7 +375,7 @@ class IcelandBacklight : public IOService {
+         }
+         if (next != self->level) {
+             self->level = next;
+-            self->applyCurrent(false);
++            self->applyCurrentChecked(false);
+         }
+         if (next != self->to) sender->setTimeoutMS(kStepMs);
+     }
+@@ -374,7 +384,7 @@ class IcelandBacklight : public IOService {
+         fade->cancelTimeout();
+         if (ms == 0u) {
+             level = from = to = goal;
+-            applyCurrent(false);
++            applyCurrentChecked(false);
+             return;
+         }
+         from = level;
+@@ -465,7 +475,7 @@ class IcelandBacklight : public IOService {
+                           imp ? "AppleARMBacklight" : "IcelandBacklight",
+                           control, gInitLevel[0], gInitLevel[1], level, kMaxLevel);
+         if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) {
+-            applyCurrent(true);
++            applyCurrentChecked(true);
+         }
+     }
+
+@@ -637,6 +647,7 @@ extern "C" void iceland_backlight_sleep(bool dark) {
+         return;
+     }
+     bool counted = false;
++    __atomic_store_n(&gWakeHwRetries, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gWakeFrames, shownFrames(counted), __ATOMIC_RELEASE);
+     __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+     __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+@@ -645,7 +656,6 @@ extern "C" void iceland_backlight_sleep(bool dark) {
+     } else {
+         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+-        __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+         (void)applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
+     }
+ }
+diff --git a/package/power/IcelandSleep.cpp b/package/power/IcelandSleep.cpp
+index 00a73ad..14b5bab 100644
+--- a/package/power/IcelandSleep.cpp
++++ b/package/power/IcelandSleep.cpp
+@@ -256,9 +256,9 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void
+         if (root && gWakeSource == WakePower) {
+             root->requestUserActive(root, "iceland power key");
+         }
+-        if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
+         if (iceland_backlight_sleep) iceland_backlight_sleep(false);
+         if (iceland_touch_sleep) iceland_touch_sleep(false);
++        if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
+         if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
+         break;
+     }
+diff --git a/package/power/IcelandThermalLevel.cpp b/package/power/IcelandThermalLevel.cpp
+index df2d23b..19f1f22 100644
+--- a/package/power/IcelandThermalLevel.cpp
++++ b/package/power/IcelandThermalLevel.cpp
+@@ -36,6 +36,7 @@
+ extern "C" {
+ extern kmod_info_t g_kernel_kmod_info;
+ void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++void iceland_smc_publish(IOService *platform);
+ void iceland_thermal_static_init(void) __asm__("__GLOBAL__sub_I_IcelandThermalLevel.cpp");
+
+ int32_t  iceland_cpu_temp_deci(unsigned domain) __attribute__((weak_import));
+@@ -438,6 +439,7 @@ void thermalInitThread(void *, wait_result_t) {
+     registerLpmController(root);
+     registerIopmPublisher();
+     publishSmcSensorDispatcher(platform);
++    iceland_smc_publish(platform);
+     thread_terminate(current_thread());
+ }
+ }  // namespace
+diff --git a/package/power/build_power.py b/package/power/build_power.py
+index feaa0ec..d4d9375 100644
+--- a/package/power/build_power.py
++++ b/package/power/build_power.py
+@@ -42,7 +42,9 @@ def build_power_objects(
+     syscfg_o = power_out / 'IcelandSysCfg.o'
+     syscfg_late = power_out / 'IcelandSysCfg.late.o'
+     thermal_o = power_out / 'IcelandThermalLevel.o'
++    smc_o = power_out / 'IcelandSmcBridge.o'
+     thermal_late = power_out / 'IcelandThermalLevel.late.o'
++    smc_late = power_out / 'IcelandSmcBridge.late.o'
+
+     compile_cpp(power_dir / 'IcelandPlatformPower.cpp', plat_o, inc_flags)
+     compile_cpp(power_dir / 'IcelandCpuFreqProbe.cpp', cpufreq_o, inc_flags)
+@@ -57,8 +59,10 @@ def build_power_objects(
+     compile_cpp(power_dir / 'IcelandSysCfg.cpp', syscfg_o, inc_flags)
+     make_late(objcopy, syscfg_o, syscfg_late, 'IcelandSysCfg.cpp')
+     compile_cpp(power_dir / 'IcelandThermalLevel.cpp', thermal_o, inc_flags)
++    compile_cpp(power_dir / 'IcelandSmcBridge.cpp', smc_o, inc_flags)
+     make_late(objcopy, thermal_o, thermal_late, 'IcelandThermalLevel.cpp')
++    make_late(objcopy, smc_o, smc_late, 'IcelandSmcBridge.cpp')
+
+-    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, syscfg_late, thermal_late]
+-    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+SysCfg+ThermalLPM): {len(objs)} objects')
++    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, syscfg_late, thermal_late, smc_late]
++    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+SysCfg+ThermalLPM+SMC): {len(objs)} objects')
+     return objs
+diff --git a/package/wifi/IcelandWifiNet.cpp b/package/wifi/IcelandWifiNet.cpp
+index f896ddc..4645d30 100644
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -414,7 +414,10 @@ void flush_rx() {
+     gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+     struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
+     const uint64_t began = rx_now();
+-    const errno_t error = ifnet_input(gIf, packets, &inc);
++    // Skywalk input does not propagate batch statistics to the legacy interface counters.
++    const bool skywalk = (ifnet_capabilities_supported(gIf) & IFCAP_SKYWALK) != 0;
++    const errno_t error = ifnet_input(gIf, packets, skywalk ? nullptr : &inc);
++    if (skywalk && !error) ifnet_stat_increment_in(gIf, count, bytes, 0);
+     gRxTime.input += rx_now() - began;
+     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+     gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;

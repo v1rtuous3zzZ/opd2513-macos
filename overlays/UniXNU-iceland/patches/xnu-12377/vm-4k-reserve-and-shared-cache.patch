@@ -13,7 +13,7 @@
  
 --- a/osfmk/vm/vm_shared_region_pager.c
 +++ b/osfmk/vm/vm_shared_region_pager.c
-@@ -487,15 +487,18 @@
+@@ -487,15 +487,20 @@
  	shared_region_pager_t           pager,
  	vm_object_offset_t              backing_offset,
  	void                            *buffer,
@@ -30,10 +30,12 @@
  retry:
 +	/* A shadow walk can narrow the window even on a retry. */
 +	local_fault = *fault_info;
++	local_fault.lo_offset = backing_offset;
++	local_fault.hi_offset = backing_offset + PAGE_SIZE;
  	vm_page_grab_prime();
  	vm_object_lock(object);
  	vm_object_paging_begin(object);
-@@ -503,17 +506,21 @@
+@@ -503,17 +508,21 @@
  	prot = VM_PROT_READ;
  	page = VM_PAGE_NULL;
  	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
@@ -58,28 +60,7 @@
  	case VM_FAULT_SUCCESS_NO_VM_PAGE:
  		vm_object_paging_end(object);
  		vm_object_unlock(object);
-@@ -620,6 +627,9 @@
- 		if (buffer == NULL) {
- 			return KERN_RESOURCE_SHORTAGE;
- 		}
-+		struct vm_object_fault_info window_fault = *fault_info;
-+		window_fault.lo_offset = si->si_start + (vm_object_offset_t)page_index * v5->page_size;
-+		window_fault.hi_offset = window_fault.lo_offset + v5->page_size;
- 		while (kr == KERN_SUCCESS && os_atomic_load(&mine[part], relaxed) == SRP_PART_UNKNOWN) {
- 			/* The last resolved part before this one holds a rebase whose chain leads further. */
- 			uint32_t known = part;
-@@ -632,8 +642,8 @@
- 				break;
- 			}
- 			kr = shared_region_pager_peek(pager,
--			    si->si_start + (vm_object_offset_t)page_index * v5->page_size + (vm_object_offset_t)known * PAGE_SIZE,
--			    buffer, fault_info);
-+			    window_fault.lo_offset + (vm_object_offset_t)known * PAGE_SIZE,
-+			    buffer, &window_fault);
- 			if (kr == KERN_SUCCESS) {
- 				uint32_t next;
- 				kr = vm_shared_region_slide_part_v5(si, (vm_offset_t)buffer, 0, known, start, false, &next, 0);
-@@ -930,6 +940,10 @@
+@@ -930,6 +939,10 @@
  					top_page = VM_PAGE_NULL;
  				}
  				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
