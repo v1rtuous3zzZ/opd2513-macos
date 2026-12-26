@@ -1,3 +1,5 @@
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/task.h>
