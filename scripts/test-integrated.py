@@ -56,7 +56,7 @@ def post_image(name):
 
 
 board = (pkg.parent / 'board.toml').read_text()
-assert '"artwork-display-gamut" = "P3"' in board
+assert '"artwork-display-gamut" = "sRGB"' in board and 'artwork-display-gamut' not in identity
 assert 'cpufreq-cap=2400' in board and 'iceland-gpu-dcvs=1' in board
 assert 'vmm-allow=' not in board and 'vmm-hide=' not in board
 dts = (pkg.parent / 'dts/iceland.dts').read_text()
@@ -395,15 +395,13 @@ void run(){
         assert(!query("watchdogd") && query("watchdogd",0));
     }
     IORegistryEntry root;
-    const std::vector<unsigned char> p3{'P','3',0};
-    icelandPublishIdentity(&root);
-    assert(product.gamut.bytes==p3);
-    product.gamut.bytes={'s','R','G','B',0};
-    icelandPublishIdentity(&root);
-    assert(product.gamut.bytes==p3);
-    product.gamut.bytes={'P','3','A',0};
-    icelandPublishIdentity(&root);
-    assert(product.gamut.bytes[2]=='A');
+    // Publishing platform identity must leave the panel's declared gamut alone.
+    using Bytes = std::vector<unsigned char>;
+    for (const auto &gamut : {Bytes{}, Bytes{'s','R','G','B'}, Bytes{'s','R','G','B',0}, Bytes{'P','3',0}}) {
+        product.gamut.bytes=gamut;
+        icelandPublishIdentity(&root);
+        assert(product.gamut.bytes==gamut);
+    }
     assert(defaults.hpr.bytes==std::vector<unsigned char>({1,0,0,0}));
     assert(defaults.version.bytes==std::vector<unsigned char>({2,0,0,0}));
     assert(root.serial.text.size()==12);

@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -1449,21 +1449,98 @@
+@@ -1449,21 +1449,87 @@
  
  bool gIOPlatformUUIDAndSerialDone = false;
  
@@ -27,17 +27,6 @@
 +static void
 +icelandPublishIdentity(IORegistryEntry *root)
 +{
-+	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
-+	if (product) {
-+		OSObject *value = product->getProperty("artwork-display-gamut");
-+		OSData *gamut = OSDynamicCast(OSData, value);
-+		if (!value || (gamut && (gamut->getLength() == 4 || gamut->getLength() == 5) &&
-+		    memcmp(gamut->getBytesNoCopy(), "sRGB", gamut->getLength()) == 0)) {
-+			char p3[] = "P3";
-+			product->setProperty("artwork-display-gamut", p3, sizeof(p3));
-+		}
-+		product->release();
-+	}
 +	IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
 +	if (defaults) {
 +		uint32_t hpr = 1, version = 2;
@@ -110,7 +99,7 @@
  		IOPlatformExpertDevice *provider = OSDynamicCast(IOPlatformExpertDevice, getProvider());
  		assert(provider != NULL);
  		provider->generatePlatformUUID();
-@@ -2177,15 +2254,7 @@
+@@ -2177,15 +2243,7 @@
  IOPlatformExpertDevice::configureDefaults( void )
  {
  	createNVRAM();
