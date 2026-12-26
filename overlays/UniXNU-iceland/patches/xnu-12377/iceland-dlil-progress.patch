@@ -1,23 +1,38 @@
 --- a/bsd/net/dlil_input.c
 +++ b/bsd/net/dlil_input.c
-@@ -763,6 +763,9 @@
- #endif /* (DEVELOPMENT || DEBUG) */
+@@ -56,6 +56,17 @@
  
-+/* OPD2513: the driver accounts packets at enqueue, observe dequeue separately. */
-+uint64_t opd_en0_dlil_batches;
+ extern void proto_input_run(void);
+ 
++/* Iceland's IOEthernetController hands frames directly to ifnet_input.
++ * Skywalk capability alone does not mean a nexus counted these frames.
++ * Bind by the live ifnet, never its name or a recycled index. */
++extern ifnet_t opd_wifi_direct_ifnet(void) __attribute__((weak_import));
++static inline bool
++opd_dlil_owns_stats(ifnet_t ifp)
++{
++	return !(ifp->if_capabilities & IFCAP_SKYWALK) ||
++	       (opd_wifi_direct_ifnet != NULL && ifp == opd_wifi_direct_ifnet());
++}
 +
- static void
- dlil_input_packet_list_common(struct ifnet *ifp_param, mbuf_ref_t m,
-     u_int32_t cnt, ifnet_model_t mode, boolean_t ext)
- {
-@@ -780,6 +783,10 @@
- 	bool io_pm_is_lpw_mode = is_net_lpw_mode();
+ static errno_t dlil_input_async(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp);
+ static errno_t dlil_input_sync(struct dlil_threading_info *inp, struct ifnet *ifp, struct mbuf *m_head, struct mbuf *m_tail, const struct ifnet_stat_increment_param *s, boolean_t poll, struct thread *tp);
+ static void dlil_input_cksum_dbg(struct ifnet *ifp, struct mbuf *m, char *frame_header, protocol_family_t pf);
+@@ -581,7 +592,7 @@
+ 	 * the stats are already incremented there; otherwise
+ 	 * do it here.
+ 	 */
+-	if (!(ifp->if_capabilities & IFCAP_SKYWALK))
++	if (opd_dlil_owns_stats(ifp))
+ #endif /* SKYWALK */
+ 	notify = dlil_input_stats_sync(ifp, inp);
  
-+	if (m != NULL && ifp != NULL && strcmp(if_name(ifp), "en0") == 0) {
-+		__atomic_fetch_add(&opd_en0_dlil_batches, 1, __ATOMIC_RELAXED);
-+	}
-+
- 	KERNEL_DEBUG(DBG_FNC_DLIL_INPUT | DBG_FUNC_START, 0, 0, 0, 0, 0);
+@@ -1232,7 +1243,7 @@
+ 		 * the stats are already incremented there; otherwise
+ 		 * do it here.
+ 		 */
+-		if (!(ifp->if_capabilities & IFCAP_SKYWALK))
++		if (opd_dlil_owns_stats(ifp))
+ #endif /* SKYWALK */
+ 		notify = dlil_input_stats_sync(ifp, inp);
  
- 	if (ext && mode == IFNET_MODEL_INPUT_POLL_ON && cnt > 1 &&
- 	    (poll_ival = if_rxpoll_interval_pkts) > 0) {

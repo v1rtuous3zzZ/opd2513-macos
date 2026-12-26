@@ -575,8 +575,8 @@ int main(int argc, char **argv) {
         }
 
         if (!gUa.ready) {
-            note("%s; exiting cleanly", gUa.error);
-            return doOnce ? 1 : 0;
+            note("%s; continuing with desktop HID keyboard only", gUa.error);
+            if (atLoginWindow()) return doOnce ? 1 : 0;
         }
 
         if (doOnce) {
@@ -621,7 +621,7 @@ int main(int argc, char **argv) {
 
         gRunning = true;
         note("started (session=%s cover=%d ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
-             atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount, gTouchKeyboard == ERHAI_TOUCH_THERE, gLocked, gUa.isEnabled());
+             atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount, gTouchKeyboard == ERHAI_TOUCH_THERE, gLocked, gUa.ready && gUa.isEnabled());
         reconcile("startup");
         // The distributed center delivers on the main run loop, which also drains the main queue.
         CFRunLoopRun();

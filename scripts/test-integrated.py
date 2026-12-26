@@ -152,6 +152,8 @@ assert 'local_fault.lo_offset = backing_offset;' in reserve
 assert 'local_fault.hi_offset = backing_offset + PAGE_SIZE;' in reserve
 assert 'kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING' in reserve
 assert 'int shared_region_unnest_logging = 0;' in reserve
+assert ' int shared_region_unnest_logging = 0;' in (patches / 'vm-common-auth.patch').read_text()
+assert series.index('vm-4k-reserve-and-shared-cache.patch') < series.index('vm-common-auth.patch')
 
 
 code = r'''
@@ -247,7 +249,7 @@ struct Picker {
 };
 static uint32_t gSocMaxTempDeci=360;
 static unsigned cpuLevel(unsigned d, unsigned cap, unsigned load, bool bootBoost, bool coolSample,
-                         bool inputBoost, bool readHint, bool lpmActive, bool gpuHeavy){
+                         bool inputBoost, bool readHint, bool lpmActive, bool gpuHeavy, bool sensorsLive=true){
     uint32_t domTarget[2]={18,14}, domCur[2]={1,1}, util[2]={load,load},downHold[2]={};
     const bool utilOk=true, gpuLight=false, wakeQuiet=false;
 ''' + span(cpu,'        auto pctLvl =','        // Derive ordered thermal limits') + span(
@@ -259,7 +261,7 @@ static unsigned cpuLevel(unsigned d, unsigned cap, unsigned load, bool bootBoost
     cpu,'                uint32_t effCap = thermalCap[d];','                if (want != domCur[d])') + r'''
     return want;
 }
-static unsigned bandwidth(unsigned want,bool uiActive,bool lpmOn,unsigned smoothBusy,int lastGpuT,int lastBattT){
+static unsigned bandwidth(unsigned want,bool uiActive,bool lpmOn,unsigned smoothBusy,int lastGpuT,int lastBattT,bool sensorsLive=true,bool active=true){
 ''' + span(gpu,'        uint32_t minBw = 3u;', '        if (want != cur || bootBwExpired') + r'''
     return minBw;
 }
@@ -277,6 +279,9 @@ namespace radioTest {
 bool gPower=true, gSleepRadioOff=false, gLinkSuppressed=false;
 constexpr int NW_STA_OFF=9, kEvPowerChanged=1;
 int gAir, delay, waited, wakes;
+unsigned gScanning=0;
+int gCachedScan=1;
+void thread_call_cancel(int){}
 uint32_t cycleEnabled=1;
 void PE_parse_boot_argn(const char*,uint32_t *v,size_t){*v=cycleEnabled;}
 std::vector<int> steps;
@@ -532,8 +537,10 @@ void checkPower(){
     assert(cpuLevel(0,18,0,false,false,false,true,false,false)==1);
     assert(bandwidth(1,false,false,0,350,260)==3);
     assert(bandwidth(15,false,false,0,350,260)==11);
-    assert(bandwidth(1,true,true,0,350,260)==3);
-    assert(bandwidth(1,true,false,0,350,260)==3);
+    assert(bandwidth(1,true,true,0,350,260,true,false)==3);
+    assert(bandwidth(15,true,false,100,350,260,false,true)==3);
+    assert(cpuLevel(1,14,100,false,false,true,false,false,false,false)<14);
+    assert(bandwidth(15,true,false,100,350,260,true,false)==3);
     assert(bandwidth(2,true,false,1,350,260)==9);
     assert(bandwidth(2,true,false,8,350,260)==11);
     assert(cpuLevel(1,14,0,false,true,true,false,false,false)<14);
@@ -926,31 +933,47 @@ failure = fired.split('else if (__atomic_load_n(&gWakeHwRetries, __ATOMIC_ACQUIR
 assert '__atomic_add_fetch(&gWakeHwRetries, 1u,' in failure and 'sender->setTimeoutMS(' in failure
 
 rx = span(wifi, 'void flush_rx() {', '\n}')
-assert 'skywalk = (ifnet_capabilities_supported(gIf) & IFCAP_SKYWALK) != 0' in rx
-assert 'error = ifnet_input(gIf, packets, skywalk ? nullptr : &inc)' in rx
-assert 'if (skywalk && !error) ifnet_stat_increment_in(gIf, count, bytes, 0)' in rx
+assert 'ifnet_input(gIf, packets, nullptr)' in rx
+assert 'ifnet_stat_increment_in' not in rx and 'gRxPendingBytes' not in wifi
 assert series.count('iceland-dlil-progress.patch') == 1
-assert 'opd_en0_dlil_batches' in additions(patches/'iceland-dlil-progress.patch')
+dlil = additions(patches/'iceland-dlil-progress.patch')
+assert dlil.count('if (opd_dlil_owns_stats(ifp))')==2
 assert 'if (!gCachedScan) return ENOMEM;' in wifi
-# The watchdog must observe dequeue progress even while if_data grows at submit.
+# Exercise the production owner predicate, delayed callback and stall policy.
 watch = r"""
 #include <cstdint>
 #include <cassert>
 #include <cstring>
 #include <cstdio>
 uint32_t gRxFrames;
-uint64_t opd_en0_dlil_batches;
+struct If { unsigned if_capabilities; } device={1},other={1},legacy={0};
+using ifnet_t=If*;
+constexpr unsigned IFCAP_SKYWALK=1;
+ifnet_t gIf=&device;
+struct ifnet_stats_param { uint64_t packets_in; };
+uint64_t received;
+void ifnet_stat(ifnet_t, ifnet_stats_param *p){p->packets_in=received;}
+using thread_call_param_t=void*;
+bool gPower=true,gSleepRadioOff=false;
+unsigned gScanning, completions;
+const int kEvScanDone=1;
+void post_event(int,void*,int){++completions;}
+""" + span(wifi,'extern "C" ifnet_t opd_wifi_direct_ifnet(void) {','// Called once the module') + span(dlil,'static inline bool','}') + "}\n" + span(wifi,'void cached_scan_done(', 'void on_connect_done(') + r"""
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;
 int boot_kthread_report(const char*, char*, unsigned) {return 1;}
 unsigned boot_cpu_kick(char *out, unsigned) {out[0]=0; return 1;}
 void log(int, const char*, ...) {}
 """ + span(wifi,'void check_input() {','// IOKit') + r"""
 int main(){
-    for(int i=0;i<5;i++){++gRxFrames;++opd_en0_dlil_batches;check_input();}
+    assert(opd_dlil_owns_stats(&device) && !opd_dlil_owns_stats(&other) && opd_dlil_owns_stats(&legacy));
+    gScanning=1;cached_scan_done(nullptr,nullptr);assert(gScanning && !completions);
+    gScanning=0;cached_scan_done(nullptr,nullptr);assert(completions==1);
+    gSleepRadioOff=true;cached_scan_done(nullptr,nullptr);assert(completions==1);
+    for(int i=0;i<5;i++){++gRxFrames;++received;check_input();}
     assert(!gStall.count);
     for(int i=0;i<6;i++){++gRxFrames;check_input();}
     assert(gStall.kicks==2 && gStall.count==1);
-    ++opd_en0_dlil_batches;check_input();
+    ++received;check_input();
     assert(gStall.cleared==1);
     for(int i=0;i<4;i++){++gRxFrames;check_input();check_input();}
     assert(gStall.kicks==2);

@@ -22,7 +22,7 @@ index 643d96b..0686995 100644
 @@ -744,6 +744,17 @@ log_stack_execution_failure(addr64_t vaddr, vm_prot_t prot)
   * 3+	- unthrottled logging of all unnesting events
   */
- int shared_region_unnest_logging = 1;
+ int shared_region_unnest_logging = 0;
 +static uint64_t shared_region_unnest_events, shared_region_unnest_unexpected;
 +extern uint64_t shared_region_auth_remaps, shared_region_common_auth_mappings;
 +SYSCTL_QUAD(_vm, OID_AUTO, shared_region_unnest_events, CTLFLAG_RD | CTLFLAG_LOCKED,

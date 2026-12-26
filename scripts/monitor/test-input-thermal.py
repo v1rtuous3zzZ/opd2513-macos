@@ -60,6 +60,23 @@ void poll(unsigned cnt) {
     prevCount = cnt;
 }
 int main() {
+    OpdThermalSample sample={};
+    assert(!fullTsens(sample) && !batteryObservation(sample));
+    sample.sampledMs=4000;sample.batteryMs=2000;
+    sample.batteryCenti=3999;sample.batteryValid=1;
+    sample.valid[0]=4095;sample.valid[1]=15;sample.valid[2]=2047;
+    for(unsigned i=0;i<3;++i)sample.peak[i]=420;
+    assert(fullTsens(sample));
+    const auto obs=batteryObservation(sample);
+    assert(measuredBattery(obs,4000)==400 && measuredBattery(obs,4001)==-1000);
+    assert(measuredBattery(obs,1999)==-1000);
+    sample.batteryMs=1999;assert(!batteryObservation(sample));
+    sample.batteryMs=4100;assert(!batteryObservation(sample));
+    sample.batteryMs=3900;sample.batteryValid=0;assert(!batteryObservation(sample));
+    for(unsigned i=0;i<3;++i) {
+        sample.valid[i]^=1;assert(!fullTsens(sample));sample.valid[i]^=1;
+        sample.peak[i]=0;assert(!fullTsens(sample));sample.peak[i]=420;
+    }
     poll(1);
     for (int i=0;i<250;++i) poll(1);
     assert(boosts == 1 && reports == 1);

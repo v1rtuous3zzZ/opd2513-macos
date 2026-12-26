@@ -283,6 +283,8 @@ static Keyboard *keyboard;
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
     [self relabel];
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    locked = [session[@"CGSSessionScreenIsLocked"] boolValue];
     [self settleAfter:0];
     if ([NSEvent respondsToSelector:@selector(addBackgroundTouchMonitorWithHandler:)])
         elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
@@ -333,6 +335,7 @@ static Keyboard *keyboard;
 }
 
 - (void)press:(unsigned)key at:(NSTimeInterval)time {
+    if (locked || external) return;
     since[key] = time;
     if (kTouchKeys[key].usage == kTouchHide) return;
     const uint8_t before = state.now.modifiers;
@@ -341,6 +344,7 @@ static Keyboard *keyboard;
 }
 
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
+    if (locked || external) return;
     const NSTimeInterval held = time - since[key];
     if (kTouchKeys[key].usage == kTouchHide) {
         choice = kLower;
@@ -411,6 +415,7 @@ static Keyboard *keyboard;
 }
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
+    if (locked) return;
     focus = controller;
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -451,14 +456,21 @@ static Keyboard *keyboard;
     [self settleAfter:0];
 }
 - (void)toggle {
+    if (locked || external) return;
     choice = shown ? kLower : kRaise;
     [self settleAfter:0];
 }
 
 - (void)lock {
     locked = YES;
+    shown = NO;
+    choice = kNoChoice;
+    focus = nil;
+    takesText = NO;
+    [panel orderOut:nil];
+    [bubble orderOut:nil];
+    [keys.layer removeAnimationForKey:@"slide"];
     [self letGo];
-    [self settleAfter:0];
 }
 
 - (void)unlock {
@@ -476,7 +488,7 @@ static Keyboard *keyboard;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
     if (!screen) screen = NSScreen.mainScreen;
-    const BOOL raise = screen && !locked && (choice == kNoChoice ? takesText && !external : choice == kRaise);
+    const BOOL raise = screen && !locked && !external && (choice == kNoChoice ? takesText : choice == kRaise);
     if (screen && !raise && !locked && !external) {
         NSRect v = screen.visibleFrame;
         [bubble setFrameOrigin:NSMakePoint(NSMaxX(v)-62, NSMinY(v)+v.size.height*0.22)];

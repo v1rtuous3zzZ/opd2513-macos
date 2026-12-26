@@ -8,7 +8,15 @@
 +iceland-dlil-progress.patch
 --- a/package/power/IcelandCpuFreqProbe.cpp
 +++ b/package/power/IcelandCpuFreqProbe.cpp
-@@ -366,8 +366,8 @@
+@@ -33,6 +33,7 @@
+ int32_t iceland_cpu_temp_deci(unsigned domain);
+ uint32_t iceland_cpu_temp_checks(void);
+ int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
++extern "C" bool opd_tsens_live(void) __attribute__((weak_import));
+ bool iceland_panel_dark(void);
+ extern volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
+ void iceland_thermal_update_iopm(uint32_t warn, uint32_t cpuSpeedPct) __attribute__((weak_import));
+@@ -366,8 +367,8 @@
          const uint32_t floorLvl[2]       = { pctLvl(0, 70u), pctLvl(1, 65u) };
          const uint32_t severeFloorLvl[2] = { pctLvl(0, 56u), pctLvl(1, 50u) };
          const uint32_t emergencyLvl[2]   = { pctLvl(0, 44u), pctLvl(1, 38u) };
@@ -19,7 +27,58 @@
          const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
          const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
          const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
-@@ -612,9 +612,9 @@
+@@ -451,7 +452,7 @@
+         uint64_t lastThermalUpNs = 0;
+         uint64_t lastLogNs = 0;
+         // Keep the 25 s boot ceiling, but choose the floor from actual demand.
+-        bool coolSample = false;
++        bool coolSample = false, sensorsLive = false;
+         __atomic_store_n(&gBootBoostUntilNs, nowNs() + 25000000000ULL, __ATOMIC_RELEASE);
+         for (unsigned d = 0; d < scanDomains; ++d) {
+             __atomic_store_n(&gCpuLiveMaxMHz[d], domMHz(d, domTarget[d]), __ATOMIC_RELEASE);
+@@ -521,9 +522,10 @@
+                 const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 1000000000ULL);
+                 if (allowClimb) lastThermalUpNs = tNs;
+                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
+-                const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
+-                coolSample = (&iceland_battery_temp_deci != nullptr) && temp[0] > 0 && temp[1] > 0 && temp[0] < 700 && temp[1] < 700 &&
+-                             battT > 0 && battT < 390;
++                const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : -1000;
++                sensorsLive = (&opd_tsens_live != nullptr) && opd_tsens_live() &&
++                              temp[0] > 0 && temp[1] > 0 && battT > 0;
++                coolSample = sensorsLive && temp[0] < 700 && temp[1] < 700 && battT < 390;
+                 if (temp[0] > -1000) __atomic_store_n(&gCpuLiveTempDeci[0], temp[0], __ATOMIC_RELEASE);
+                 if (temp[1] > -1000) __atomic_store_n(&gCpuLiveTempDeci[1], temp[1], __ATOMIC_RELEASE);
+                 int32_t maxT = (temp[0] > temp[1]) ? temp[0] : temp[1];
+@@ -532,7 +534,8 @@
+                 }
+                 __atomic_fetch_add(&gCpuTempChecks, 1u, __ATOMIC_RELEASE);
+                 for (unsigned d = 0; d < scanDomains; ++d) {
+-                    if (!domTarget[d] || temp[d] <= -1000) continue;
++                    if (!domTarget[d]) continue;
++                    // Missing telemetry may tighten a cap, never release one.
+                     uint32_t cap = thermalCap[d];
+                     const uint32_t severeFloor = severeFloorLvl[d];
+                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
+@@ -542,6 +545,8 @@
+                         if (cap > emergMin) {
+                             cap = emergMin;
+                         }
++                    } else if (!sensorsLive) {
++                        if (cap > severeFloor) cap = severeFloor;
+                     } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 86 C die or >= 42.5 C battery
+                         hotHoldUntilNs[d] = tNs + 10000000000ULL;
+                         if (cap > severeFloor) {
+@@ -604,7 +609,7 @@
+             for (unsigned d = 0; d < scanDomains; ++d) {
+                 if (!domTarget[d]) continue;
+                 uint32_t effCap = thermalCap[d];
+-                if (lpmActive && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
++                if ((!sensorsLive || lpmActive) && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
+                 if (wakeQuiet && !bootBoost && !gpuHeavy && wakeCapLvl[d] < effCap) effCap = wakeCapLvl[d];
+                 if (bootBoost && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
+                 uint32_t floor = idleLvl[d];
+@@ -612,9 +617,9 @@
                      // A busy core can still select the old ceiling below.
                      // Do not keep both clusters there while launchd waits for I/O.
                      floor = coolSample ? pctLvl(d, d == 0u ? 48u : 36u) : idleLvl[d];
@@ -31,7 +90,7 @@
                      if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
                      if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
                  }
-@@ -639,7 +639,7 @@
+@@ -639,7 +644,7 @@
                          if (need > effCap) need = effCap;
                          if (need > want) want = need;
                      }
@@ -40,7 +99,7 @@
                      // Fallback if kernel telemetry symbol unavailable
                      want = effCap;
                  }
-@@ -649,14 +649,14 @@
+@@ -649,14 +654,15 @@
                      if (effCap > gpuFirstCap) effCap = gpuFirstCap;
                  }
                  if (want < domCur[d]) {
@@ -53,23 +112,160 @@
                          downHold[d] = 0u;
                          const uint32_t diff = domCur[d] - want;
 -                        uint32_t step = trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
-+                        uint32_t step = (trulyIdle && d == 1u) ? diff : trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
++                        uint32_t step = diff > 4u ? 2u : 1u;
++                        if (trulyIdle) step = (d == 1u || diff < 8u) ? diff : 8u;
                          want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
                      }
                  } else {
 --- a/package/adreno840/IcelandGpuPower.cpp
 +++ b/package/adreno840/IcelandGpuPower.cpp
-@@ -1146,8 +1146,8 @@
+@@ -915,6 +915,7 @@
+ extern "C" void iceland_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
+ extern "C" int32_t iceland_soc_max_temp_deci(void) __attribute__((weak_import));
+ extern "C" int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
++extern "C" bool opd_tsens_live(void) __attribute__((weak_import));
+ extern "C" bool iceland_panel_dark(void);
+ extern "C" volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
+ static void gpuDcvsThread(void *, wait_result_t) {
+@@ -972,7 +973,8 @@
+     };
+     int32_t lastGpuT = 0;
+     int32_t lastSocT = 0;
+-    int32_t lastBattT = 250;
++    int32_t lastBattT = -1000;
++    bool sensorsLive = false;
+     uint32_t prevMinBw = 3u;
+     uint32_t lastSubmitted = gRing.lastSubmitted();
+     uint64_t lastSubmitT = 0;
+@@ -1084,8 +1086,10 @@
+             if (thNs >= 500ull * NSEC_PER_MSEC) {
+                 lastThermalT = t;
+                 const int32_t cpuT = (&iceland_soc_max_temp_deci) ? iceland_soc_max_temp_deci() : 0;
+-                const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
++                const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : -1000;
+                 const int32_t gpuT = readGpuTempDeci();
++                sensorsLive = (&opd_tsens_live != nullptr) && opd_tsens_live() &&
++                              cpuT > 0 && gpuT > 0 && battT > 0;
+                 lastSocT = cpuT;
+                 lastBattT = battT;
+                 const int32_t effGpuT = (gpuT > -1000) ? gpuT : cpuT;
+@@ -1093,6 +1097,8 @@
+                 if (effGpuT > -1000) __atomic_store_n(&gGpuLiveTempDeci, effGpuT, __ATOMIC_RELEASE);
+                 if (effGpuT >= 960 || cpuT >= 980 || battT >= 445) {
+                     thermalTop = (thermalTop > emergFloor + 2u) ? (thermalTop - 2u) : emergFloor;
++                } else if (!sensorsLive) {
++                    if (thermalTop > emergFloor) thermalTop = emergFloor;
+                 } else if (effGpuT >= 880 || battT >= 425) {
+                     if (thermalTop > warmFloor) --thermalTop;
+                     else if (thermalTop < warmFloor) ++thermalTop;
+@@ -1109,6 +1115,7 @@
+         const bool lpmOn = dark || ((&iceland_pm_lpm != nullptr) &&
+                            (__atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u));
+         uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
++        if (!sensorsLive && top > emergFloor) top = emergFloor;
+         if (lpmOn && uiFloorLvl < top) top = uiFloorLvl;
+         const bool inputActive = (t < __atomic_load_n(&gGpuInputBoostUntil, __ATOMIC_ACQUIRE));
+         const bool uiActive = !dark && (inputActive || uiBurstActive);
+@@ -1145,8 +1152,8 @@
+         if (want > top) want = top;
          const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
          uint32_t minBw = 3u;
-         if (lastGpuT < 960 && lastBattT < 445) {
+-        if (lastGpuT < 960 && lastBattT < 445) {
 -            if (!lpmOn && (uiActive || smoothBusy >= 30u || want >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
--            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
++        if (sensorsLive && active && lastGpuT < 960 && lastBattT < 445) {
 +            if (!lpmOn && ((uiActive && smoothBusy >= 8u) || smoothBusy >= 30u || want >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
-+            else if ((uiActive && (smoothBusy || want > 1u)) || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
+             else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
          }
          if (want != cur || bootBwExpired || minBw != prevMinBw) {
-             if (gpuDcvsVote(want, minBw)) {
+--- a/package/power/IcelandBatteryProbe.cpp
++++ b/package/power/IcelandBatteryProbe.cpp
+@@ -293,7 +293,9 @@
+ volatile int32_t  gLiveVbatMv       = 0;
+ volatile int32_t  gLiveIbatMa       = 0;
+ volatile int32_t  gLiveTempC        = 25;
+-volatile int32_t  gLiveTempDeciC    = 250;
++// A temperature and its sample time are a single atomic observation.
++uint64_t gBatteryObservation;
++uint64_t gFullTsensMs;
+ volatile int32_t  gLiveUsbType      = 0;
+ volatile int32_t  gLiveVbusMv       = 0;
+ volatile int32_t  gLivePdSvooc      = 0;
+@@ -975,6 +977,23 @@
+     uint32_t valid[3], batteryValid;
+ };
+ static_assert(sizeof(OpdThermalSample) == 48, "OPDThermalSample layout");
++
++static uint64_t batteryObservation(const OpdThermalSample &s) {
++    if (!s.batteryValid || !s.batteryMs || s.batteryMs > s.sampledMs ||
++        s.sampledMs - s.batteryMs > 2000 || s.batteryCenti <= 0 || s.batteryCenti > 9000) return 0;
++    return (s.batteryMs << 16) | uint64_t((s.batteryCenti + 9) / 10);
++}
++static int32_t measuredBattery(uint64_t obs, uint64_t now) {
++    const uint64_t stamp = obs >> 16;
++    if (!stamp || now < stamp || now - stamp > 2000) return -1000;
++    return int32_t(obs & 0xffffu);
++}
++static bool fullTsens(const OpdThermalSample &s) {
++    if (s.valid[0] != 0xfff || s.valid[1] != 0xf || s.valid[2] != 0x7ff) return false;
++    for (unsigned i = 0; i < 3; ++i)
++        if (s.peak[i] <= 0 || s.peak[i] > 1500) return false;
++    return true;
++}
+ 
+ void sampleTsens(const Win &w, unsigned count, int32_t &peak, uint32_t &valid) {
+     peak = -2048;
+@@ -1414,7 +1433,6 @@
+         __atomic_store_n(&gLiveVbatMv, s.voltage_mv, __ATOMIC_RELEASE);
+         __atomic_store_n(&gLiveIbatMa, s.current_ma, __ATOMIC_RELEASE);
+         __atomic_store_n(&gLiveTempC, s.temperature_valid ? (s.temperature / 100) : 25, __ATOMIC_RELEASE);
+-        __atomic_store_n(&gLiveTempDeciC, s.temperature_valid ? (s.temperature / 10) : 250, __ATOMIC_RELEASE);
+         __atomic_store_n(&gLiveUsbType, s.external ? s.usb_type : 0, __ATOMIC_RELEASE);
+         __atomic_store_n(&gLiveVbusMv, s.external ? s.adapter_mv : 0, __ATOMIC_RELEASE);
+         __atomic_store_n(&gLivePdSvooc, (s.external && s.oplus_pd_svooc > 0) ? 1 : 0, __ATOMIC_RELEASE);
+@@ -1693,6 +1711,8 @@
+                 sample.batteryCenti = live.temperature;
+                 sample.batteryValid = live.present && live.charge_known && live.temperature_valid;
+             }
++            __atomic_store_n(&gBatteryObservation, batteryObservation(sample), __ATOMIC_RELEASE);
++            __atomic_store_n(&gFullTsensMs, fullTsens(sample) ? sampled : 0ULL, __ATOMIC_RELEASE);
+             c->svc->setProperty("OPDThermalSample", (void *)&sample, (unsigned)sizeof(sample));
+         }
+ 
+@@ -1806,13 +1826,22 @@
+ }
+ 
+ extern "C" int32_t iceland_battery_temp_deci(void) {
+-    return __atomic_load_n(&gLiveTempDeciC, __ATOMIC_ACQUIRE);
++    const uint64_t obs = __atomic_load_n(&gBatteryObservation, __ATOMIC_ACQUIRE);
++    return measuredBattery(obs, battNowMs());
++}
++
++extern "C" bool opd_tsens_live(void) {
++    const uint64_t stamp = __atomic_load_n(&gFullTsensMs, __ATOMIC_ACQUIRE);
++    const uint64_t now = battNowMs();
++    return stamp && now >= stamp && now - stamp <= 1000;
+ }
+ 
+ extern "C" void iceland_battmgr_prepare_sleep_fastcharge(void) {
+     const int32_t vbusMv  = __atomic_load_n(&gLiveVbusMv, __ATOMIC_ACQUIRE);
+     const int32_t vbatMv  = __atomic_load_n(&gLiveVbatMv, __ATOMIC_ACQUIRE);
+-    const int32_t tempC   = __atomic_load_n(&gLiveTempC, __ATOMIC_ACQUIRE);
++    const int32_t measured = iceland_battery_temp_deci();
++    if (measured < 100 || measured >= 400) return;
++    const int32_t tempC = measured / 10;
+     const int32_t usbType = __atomic_load_n(&gLiveUsbType, __ATOMIC_ACQUIRE);
+     const int32_t pdSvooc = __atomic_load_n(&gLivePdSvooc, __ATOMIC_ACQUIRE);
+     const int32_t otg     = __atomic_load_n(&gOtgState, __ATOMIC_ACQUIRE);
+--- a/package/power/IcelandThermalLevel.cpp
++++ b/package/power/IcelandThermalLevel.cpp
+@@ -81,6 +81,7 @@
+ bool     gCpuStale = false;
+ 
+ unsigned evalTrips(int32_t deci, const int32_t trips[3], const int32_t hyst[3], uint8_t &crossedState) {
++    if (deci <= -1000) return crossedState;
+     unsigned crossed = 0u;
+     if (deci > -1000) {
+         for (unsigned t = 0u; t < 3u; ++t) {
 --- a/package/IcelandUfs.cpp
 +++ b/package/IcelandUfs.cpp
 @@ -246,6 +246,16 @@
@@ -91,31 +287,46 @@
                  previous_.count = 0;
 --- a/package/wifi/IcelandWifiNet.cpp
 +++ b/package/wifi/IcelandWifiNet.cpp
-@@ -67,6 +67,7 @@
- // (the header declares it without C linkage; the symbol is the C one)
- extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
- extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
-+extern "C" uint64_t opd_en0_dlil_batches;
- extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
- 
- namespace {
-@@ -187,6 +188,7 @@
- // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
- sheng_wifi_air gAir;
- uint64_t gLinkUpMs;
-+uint64_t gLastWideScanMs;
- uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
- bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
- uint32_t gLogged[256 / 32];
-@@ -210,6 +212,7 @@
- // link state for the network configuration: the interface's flags and the stack's own link events
- void post_link(bool up) {
-   gLinkUpMs = up ? continuous_ms() : 0;
-+  __atomic_store_n(&gLastWideScanMs, 0ULL, __ATOMIC_RELAXED);
- #if SHENG_WIFI_ETHERNET
-   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
- #else
-@@ -421,7 +424,7 @@
+@@ -173,7 +173,7 @@
+ mbuf_t gRxSpare;         // spare packets of the batch being received (WiFi thread only)
+ mbuf_t gRxSpareParked;   // the same list between two batches: the next batch takes it back, the traffic thread frees it once receive is quiet
+ uint32_t gRxBulkAllocations, gRxAllocRetries;
+-uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
++uint32_t gRxPendingPackets, gRxBatches, gRxLargestBatch;
+ uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 64 frames
+ uint32_t gTxRefused;         // frames the module's transmit queue did not take
+ // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
+@@ -276,7 +276,12 @@
+ void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+ // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
+ thread_call_t gCachedScan;
+-void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
++// A cached request has no radio operation to complete. It must not
++// release a later hardware scan, reset its cursor or re-arm its deadline.
++void cached_scan_done(thread_call_param_t, thread_call_param_t) {
++  if (gPower && !gSleepRadioOff && !__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE))
++    post_event(kEvScanDone, nullptr, 0);
++}
+ void on_connect_done(int result) {
+   if (!gPower || gLinkSuppressed) {
+     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
+@@ -410,18 +415,16 @@
+ }
+ void flush_rx() {
+   if (gRxHead) {
+-    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
+-    gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+-    struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
++    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets;
++    gRxHead = gRxTail = nullptr; gRxPendingPackets = 0;
+     const uint64_t began = rx_now();
+-    // Skywalk input does not propagate batch statistics to the legacy interface counters.
+-    const bool skywalk = (ifnet_capabilities_supported(gIf) & IFCAP_SKYWALK) != 0;
+-    const errno_t error = ifnet_input(gIf, packets, skywalk ? nullptr : &inc);
+-    if (skywalk && !error) ifnet_stat_increment_in(gIf, count, bytes, 0);
++    // Let XNU derive count and length from the mbuf chain after mbuf_adj(14).
++    // DLIL commits the adjusted counters when the queue is drained.
++    const errno_t error = ifnet_input(gIf, packets, nullptr);
      gRxTime.input += rx_now() - began;
      gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
      gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
@@ -124,45 +335,64 @@
    }
    // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
    // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
-@@ -775,8 +778,16 @@
-       const uint64_t now = continuous_ms();
+@@ -463,7 +466,7 @@
+ }
+ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
+ #if SHENG_WIFI_ETHERNET
+-  if (!gIf) gIf = sheng_ethernet_ifnet();
++  if (!gIf) __atomic_store_n(&gIf, sheng_ethernet_ifnet(), __ATOMIC_RELEASE);
+ #endif
+   if (!gIf || length < 14) return;
+   // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a chain (a frame larger
+@@ -500,7 +503,7 @@
+   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
+   mbuf_setnextpkt(m, nullptr);
+   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
+-  gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
++  gRxTail = m; gRxPendingPackets++;
+   if (gRxPendingPackets >= 64) flush_rx();
+ }
+ int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
+@@ -776,15 +779,16 @@
        if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
        const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
--      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-+      // Avoid repeated off-channel sweeps on a healthy association.
-+      // Never defer directed probes, weak links or empty-cache discovery.
-+      const bool wide = !ssidLength && !frequencies && link == ShengWifiLinkUp;
-+      const uint64_t last = __atomic_load_n(&gLastWideScanMs, __ATOMIC_RELAXED);
-+      const bool cached = nw_wifi_bss_count() > 0;
-+      const bool recent = wide && cached && st.signal_dbm < 0 && st.signal_dbm >= -70 &&
-+                          last && now >= last && now - last < 30000;
-+      if (recent || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, cached, mhz, frequencies, now)) {
-         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+       if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
 +        if (!gCachedScan) return ENOMEM;
          static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
++        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
        // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
-@@ -786,6 +797,7 @@
+-      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
+-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
++      const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0;
++      gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                              frequencies ? mhz : nullptr, frequencies);
-       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+-      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
++      if (result) { if (!merged) __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
++      if (gCachedScan) thread_call_cancel(gCachedScan);
        if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
-+      if (!merged && wide) __atomic_store_n(&gLastWideScanMs, now, __ATOMIC_RELAXED);
        sheng_wifi_wake(); return 0; }
      case kAssociate: {
-       assoc_parameters a{};
-@@ -1097,14 +1109,17 @@
- // every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
+@@ -1056,7 +1060,7 @@
+   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+   char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx);
+   log(6, "wifi-net: en0 address %s, packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", text, static_cast<unsigned long long>(stats.packets_in),
+-      static_cast<unsigned long long>(stats.packets_out), gRxFrames, gRxErrors, gRxLastError);
++      static_cast<unsigned long long>(stats.packets_out), __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED), gRxErrors, gRxLastError);
+   log(6, "wifi-net: tx %s", tx);
+   log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
+   log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
+@@ -1098,13 +1102,14 @@
  void check_input() {
    static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
--  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
 -  const bool moving = stats.packets_in != lastIn, offered = gRxFrames != lastFrames;
 -  lastIn = stats.packets_in; lastFrames = gRxFrames;
-+  // V50 updates if_data on submission. Only downstream DLIL progress
-+  // can distinguish a starved input worker from a healthy queue.
-+  const uint64_t consumed = __atomic_load_n(&opd_en0_dlil_batches, __ATOMIC_RELAXED);
 +  const uint32_t submitted = __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED);
-+  const bool moving = consumed != lastIn, offered = submitted != lastFrames;
-+  lastIn = consumed; lastFrames = submitted;
++  const bool moving = stats.packets_in != lastIn, offered = submitted != lastFrames;
++  lastIn = stats.packets_in; lastFrames = submitted;
    if (moving) {
      if (stalled) { if (gStall.kicked) gStall.cleared++; log(6, "wifi-net: input moves again after %u s%s", stalled, gStall.kicked ? " and a kick" : ""); }
      stalled = 0; gStall.kicked = false; return;
@@ -172,3 +402,60 @@
    if (++stalled > gStall.longest) gStall.longest = stalled;
    if (stalled == 1) gStall.count++;
    if (stalled > 3) return;   // reported and kicked twice; the per-ten-seconds line keeps the counts
+@@ -1156,7 +1161,7 @@
+     IOSleep(1000); nw_wifi_status st; visible_status(st);
+     age_rx_spares();
+ #if SHENG_WIFI_ETHERNET
+-    if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }
++    if (!gIf) { __atomic_store_n(&gIf, sheng_ethernet_ifnet(), __ATOMIC_RELEASE); if (!gIf) continue; }
+     sync_link_quality(gIf, st);
+ #endif
+     if (diagnostics && second % 10 == 0) {
+@@ -1225,6 +1230,12 @@
+   return n;
+ }
+ 
++// Called by DLIL in both synchronous and threaded receive paths. No locks
++// or driver callbacks here: the interface is published once, after naming.
++extern "C" ifnet_t opd_wifi_direct_ifnet(void) {
++  return __atomic_load_n(&gIf, __ATOMIC_ACQUIRE);
++}
++
+ // Called once the module has a station interface and a hardware address.
+ extern "C" void iceland_wifi_menu_uc_opened(void) {
+   __atomic_store_n(&gAnnounceAvailable, 1u, __ATOMIC_RELEASE);
+@@ -1235,6 +1246,7 @@
+ #if SHENG_WIFI_ETHERNET
+   if (gGrp) return;   // the ifnet comes later there
+ #endif
++  gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+   memcpy(gMac, mac, 6);
+   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
+   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
+@@ -1257,7 +1269,7 @@
+   bool attached = false;
+   for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
+   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
+-  gIf = sheng_ethernet_ifnet();
++  __atomic_store_n(&gIf, sheng_ethernet_ifnet(), __ATOMIC_RELEASE);
+   nw_wifi_set_events(&gEvents);
+   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
+     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+@@ -1280,7 +1292,7 @@
+   ifnet_set_lladdr(ifp, mac, 6);
+   // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
+   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
+-  gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++  __atomic_store_n(&gIf, ifp, __ATOMIC_RELEASE); ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+   nw_wifi_set_events(&gEvents);
+   publish_registry("en0");
+   // Unattended test credentials are used only with an explicit opt-in.
+@@ -1299,6 +1311,8 @@
+     PE_parse_boot_argn("wifi-sleep-radio", &cycle, sizeof cycle);
+     if (!cycle || !gPower || gSleepRadioOff) return;
+     gSleepRadioOff = true;
++    if (gCachedScan) thread_call_cancel(gCachedScan);
++    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+     disconnect_user();
+     nw_wifi_power(0);
+     sheng_wifi_wake();
