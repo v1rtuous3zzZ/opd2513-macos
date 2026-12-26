@@ -7,6 +7,7 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <spawn.h>
+#include <unistd.h>
 #include <sys/wait.h>
 #include <cerrno>
 #include <cstring>
@@ -67,7 +68,10 @@ void changed(void *context, io_service_t service, natural_t message, void *) {
     if (!readAction(service,value) || value == last) return;
     last = value;
     if ((value & 255) == opd::Keyboard) {
-        if (setEnabled && enabled && switching && !switching() && !enabled())
+        if (access("/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard", X_OK) == 0) {
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
+                CFSTR("org.opd2513.toggle"), nullptr, nullptr, true);
+        } else if (setEnabled && enabled && switching && !switching() && !enabled())
             setEnabled(true, false, true, true);
     } else if ((value & 255) == opd::Display) {
         display();

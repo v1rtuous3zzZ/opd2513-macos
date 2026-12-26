@@ -45,3 +45,14 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
 ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+## V51
+
+The fixed-key shared-region patch and adapted desktop keyboard are from
+[onepluspad-2pro-macos at 99d7077](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83).
+See scripts/erhai-license.txt and scripts/desktop/osk/LICENSE.txt. The original
+kernel patch is vm-share-authenticated-cache-mappings-with-fixed-native-PAC-.patch.
+The OPD2513 port adds floating placement, size presets, a collapsed button and
+hardware-key notifications. The keyboard and wake setting are separate from the
+RAM kernel. The RAM picker requires an intact stock Android boot path on reset.
+Never install the temporary picker over that slot.

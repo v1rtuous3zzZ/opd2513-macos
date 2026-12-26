@@ -21,6 +21,12 @@
 !/scripts/**/*.js
 !/scripts/**/*.patch
 !/scripts/test-buttons.cpp
+!/scripts/desktop/osk/*.m
+!/scripts/desktop/osk/*.h
+!/scripts/desktop/osk/*.plist
+!/scripts/desktop/osk/tests/*.cpp
+!/scripts/picker/*.c
+!/scripts/picker/*.h
 !/scripts/desktop/button-agent.cpp
 !/overlays/UniXNU-iceland/package/power/OpdButtons.h
 !/overlays/UniXNU-iceland/package/power/IcelandSmcProtocol.h

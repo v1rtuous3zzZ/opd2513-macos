@@ -1,0 +1,23 @@
+--- a/bsd/net/dlil_input.c
++++ b/bsd/net/dlil_input.c
+@@ -763,6 +763,9 @@
+ #endif /* (DEVELOPMENT || DEBUG) */
+ 
++/* OPD2513: the driver accounts packets at enqueue, observe dequeue separately. */
++uint64_t opd_en0_dlil_batches;
++
+ static void
+ dlil_input_packet_list_common(struct ifnet *ifp_param, mbuf_ref_t m,
+     u_int32_t cnt, ifnet_model_t mode, boolean_t ext)
+ {
+@@ -780,6 +783,10 @@
+ 	bool io_pm_is_lpw_mode = is_net_lpw_mode();
+ 
++	if (m != NULL && ifp != NULL && strcmp(if_name(ifp), "en0") == 0) {
++		__atomic_fetch_add(&opd_en0_dlil_batches, 1, __ATOMIC_RELAXED);
++	}
++
+ 	KERNEL_DEBUG(DBG_FNC_DLIL_INPUT | DBG_FUNC_START, 0, 0, 0, 0, 0);
+ 
+ 	if (ext && mode == IFNET_MODEL_INPUT_POLL_ON && cnt > 1 &&
+ 	    (poll_ival = if_rxpoll_interval_pkts) > 0) {

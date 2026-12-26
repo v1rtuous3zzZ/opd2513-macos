@@ -64,8 +64,13 @@ for i, kind in enumerate('EEEEEEPP'):
     assert f'&cpu{i} {{ unixnu,cluster-type = "{kind}"; }};' in dts
 series = (patches / 'series').read_text().splitlines()
 for name in ('iceland-amp-topology', 'vm-align-user-va-16k', 'darwin26-pipe2-clofork',
-             'macos-pac-blocks-thunks', 'arm64-commpage-crypto-isar0', 'vm-4k-reserve-and-shared-cache'):
+             'macos-pac-blocks-thunks', 'arm64-commpage-crypto-isar0', 'vm-4k-reserve-and-shared-cache', 'vm-common-auth'):
     assert series.count(name + '.patch') == 1
+auth = additions(patches / 'vm-common-auth.patch')
+for check in ('!XNU_VM_GUEST && !HAS_PARAVIRTUALIZED_PAC', 'if (use_ptr_auth)', 'ml_default_jop_pid()',
+              'shared_si->si_shared_region = NULL', 'vm_object_reference(shared_si->si_slide_object)',
+              'shared_region_common_auth_mappings', 'shared_region_auth_remaps'):
+    assert check in auth
 amp = post_image('iceland-amp-topology')
 assert '#define __ARM_AMP__' in amp and '#define CONFIG_SCHED_EDGE_OPT_OUT' in amp
 assert 'ecore_set == NULL || pcore_set == NULL' in amp and 'NO_ECORE' not in amp
@@ -527,7 +532,13 @@ void checkPower(){
     assert(cpuLevel(0,18,0,false,false,false,true,false,false)==1);
     assert(bandwidth(1,false,false,0,350,260)==3);
     assert(bandwidth(15,false,false,0,350,260)==11);
-    assert(bandwidth(1,true,true,0,350,260)==9);
+    assert(bandwidth(1,true,true,0,350,260)==3);
+    assert(bandwidth(1,true,false,0,350,260)==3);
+    assert(bandwidth(2,true,false,1,350,260)==9);
+    assert(bandwidth(2,true,false,8,350,260)==11);
+    assert(cpuLevel(1,14,0,false,true,true,false,false,false)<14);
+    assert(cpuLevel(1,14,80,false,true,true,false,false,false)==14);
+    assert(cpuLevel(0,18,0,false,false,true,false,false,false)==1);
     assert(bandwidth(15,true,false,100,960,260)==3);
     assert(bandwidth(15,true,false,100,350,445)==3);
     puts("PASS: 12288 CPU policy combinations and GPU idle, busy, thermal and low-power votes");
@@ -598,7 +609,13 @@ void checkStorage(){
     b.direction=kIODirectionIn;
     failRead=true;
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&c)==0 && c.status==kIOReturnIOError && !c.bytes && w.current_.count==0);
-    failRead=false;b.shortCopy=true;
+    failRead=false;
+    read(8,8,false);
+    read(16,8,false);
+    assert(w.current_.lba==2 && w.current_.count==28);
+    read(29*8+1,16,false);
+    assert(w.current_.lba==30 && w.current_.count==28);
+    b.shortCopy=true;
     IOStorageCompletion shortRead;
     assert(w.doAsyncReadWrite(&b,0,1,nullptr,&shortRead)==0 && shortRead.status==kIOReturnIOError && !w.copying_);
     w.copySlot_=nullptr;read(2,480,false);
@@ -912,6 +929,38 @@ rx = span(wifi, 'void flush_rx() {', '\n}')
 assert 'skywalk = (ifnet_capabilities_supported(gIf) & IFCAP_SKYWALK) != 0' in rx
 assert 'error = ifnet_input(gIf, packets, skywalk ? nullptr : &inc)' in rx
 assert 'if (skywalk && !error) ifnet_stat_increment_in(gIf, count, bytes, 0)' in rx
+assert series.count('iceland-dlil-progress.patch') == 1
+assert 'opd_en0_dlil_batches' in additions(patches/'iceland-dlil-progress.patch')
+assert 'if (!gCachedScan) return ENOMEM;' in wifi
+# The watchdog must observe dequeue progress even while if_data grows at submit.
+watch = r"""
+#include <cstdint>
+#include <cassert>
+#include <cstring>
+#include <cstdio>
+uint32_t gRxFrames;
+uint64_t opd_en0_dlil_batches;
+struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;
+int boot_kthread_report(const char*, char*, unsigned) {return 1;}
+unsigned boot_cpu_kick(char *out, unsigned) {out[0]=0; return 1;}
+void log(int, const char*, ...) {}
+""" + span(wifi,'void check_input() {','// IOKit') + r"""
+int main(){
+    for(int i=0;i<5;i++){++gRxFrames;++opd_en0_dlil_batches;check_input();}
+    assert(!gStall.count);
+    for(int i=0;i<6;i++){++gRxFrames;check_input();}
+    assert(gStall.kicks==2 && gStall.count==1);
+    ++opd_en0_dlil_batches;check_input();
+    assert(gStall.cleared==1);
+    for(int i=0;i<4;i++){++gRxFrames;check_input();check_input();}
+    assert(gStall.kicks==2);
+    puts("PASS: V51 independent en0 dequeue, bounded stall recovery, idle gaps");
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp)/'watch'
+    subprocess.run([os.getenv('CXX','c++'),'-std=c++17','-x','c++','-','-o',exe], input=watch, text=True, check=True)
+    subprocess.run([exe],check=True)
 ath = Path(__file__).with_name('ath12k-power.patch').read_text()
 for name, targets in [('dp-peer-id-zero', '"dp_peer.c"'), ('dp-bank-profile-null', '"dp.c"'),
                       ('fast-scan-no-11d', '"mac.c", "wmi.c"')]:

@@ -1,0 +1,174 @@
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -33,3 +33,5 @@
+ macos-pac-blocks-thunks.patch
+ arm64-commpage-crypto-isar0.patch
+ vm-4k-reserve-and-shared-cache.patch
++vm-common-auth.patch
++iceland-dlil-progress.patch
+--- a/package/power/IcelandCpuFreqProbe.cpp
++++ b/package/power/IcelandCpuFreqProbe.cpp
+@@ -366,8 +366,8 @@
+         const uint32_t floorLvl[2]       = { pctLvl(0, 70u), pctLvl(1, 65u) };
+         const uint32_t severeFloorLvl[2] = { pctLvl(0, 56u), pctLvl(1, 50u) };
+         const uint32_t emergencyLvl[2]   = { pctLvl(0, 44u), pctLvl(1, 38u) };
+-        // Touch wakes both clusters for the short input pulse, within the configured cap.
+-        const uint32_t inputFloor[2]     = { domTarget[0], domTarget[1] };
++        // Touch alone should not pin the P cluster. Busy cores can still request effCap.
++        const uint32_t inputFloor[2]     = { domTarget[0], pctLvl(1, 65u) };
+         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
+         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
+         const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
+@@ -612,9 +612,9 @@
+                     // A busy core can still select the old ceiling below.
+                     // Do not keep both clusters there while launchd waits for I/O.
+                     floor = coolSample ? pctLvl(d, d == 0u ? 48u : 36u) : idleLvl[d];
+-                    if (inputBoost && coolSample) floor = effCap;
++                    if (inputBoost && coolSample && !lpmActive) floor = inputFloor[d];
+                 } else {
+-                    if (inputBoost && inputFloor[d] > floor) floor = inputFloor[d];
++                    if (inputBoost && coolSample && !lpmActive && inputFloor[d] > floor) floor = inputFloor[d];
+                     if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
+                     if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
+                 }
+@@ -639,7 +639,7 @@
+                         if (need > effCap) need = effCap;
+                         if (need > want) want = need;
+                     }
+-                } else if (inputBoost || gpuLight || gpuHeavy) {
++                } else if (gpuHeavy && coolSample && !lpmActive) {
+                     // Fallback if kernel telemetry symbol unavailable
+                     want = effCap;
+                 }
+@@ -649,14 +649,14 @@
+                     if (effCap > gpuFirstCap) effCap = gpuFirstCap;
+                 }
+                 if (want < domCur[d]) {
+-                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
++                    const bool trulyIdle = (utilOk && !bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
+                     const uint32_t holdNeed = trulyIdle ? 1u : 2u;
+                     if (++downHold[d] < holdNeed) {
+                         want = domCur[d];
+                     } else {
+                         downHold[d] = 0u;
+                         const uint32_t diff = domCur[d] - want;
+-                        uint32_t step = trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
++                        uint32_t step = (trulyIdle && d == 1u) ? diff : trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
+                         want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
+                     }
+                 } else {
+--- a/package/adreno840/IcelandGpuPower.cpp
++++ b/package/adreno840/IcelandGpuPower.cpp
+@@ -1146,8 +1146,8 @@
+         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
+         uint32_t minBw = 3u;
+         if (lastGpuT < 960 && lastBattT < 445) {
+-            if (!lpmOn && (uiActive || smoothBusy >= 30u || want >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
+-            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
++            if (!lpmOn && ((uiActive && smoothBusy >= 8u) || smoothBusy >= 30u || want >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
++            else if ((uiActive && (smoothBusy || want > 1u)) || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
+         }
+         if (want != cur || bootBwExpired || minBw != prevMinBw) {
+             if (gpuDcvsVote(want, minBw)) {
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -246,6 +246,16 @@
+             }
+         } else {
+             const bool overlap = copySlot_ && !copying_;
++            // Reuse a cached prefix across a window boundary, then fetch only
++            // the tail. Do not carry buffer pointers through the unlocked copy.
++            if (overlap && !spec_.writable && !current_.contains(startLba, secs) &&
++                !previous_.contains(startLba, secs)) {
++                const Span &hit = current_.contains(startLba, 1) ? current_ : previous_;
++                if (hit.contains(startLba, 1)) {
++                    secs = hit.count - static_cast<uint32_t>(startLba - hit.lba);
++                    take = secs * kUfsSectorBytes - skip;
++                }
++            }
+             if (!overlap) {
+                 // A nested read owns bounce_ until its locked copy finishes.
+                 previous_.count = 0;
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -67,6 +67,7 @@
+ // (the header declares it without C linkage; the symbol is the C one)
+ extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+ extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
++extern "C" uint64_t opd_en0_dlil_batches;
+ extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
+ 
+ namespace {
+@@ -187,6 +188,7 @@
+ // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
+ sheng_wifi_air gAir;
+ uint64_t gLinkUpMs;
++uint64_t gLastWideScanMs;
+ uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
+ bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
+ uint32_t gLogged[256 / 32];
+@@ -210,6 +212,7 @@
+ // link state for the network configuration: the interface's flags and the stack's own link events
+ void post_link(bool up) {
+   gLinkUpMs = up ? continuous_ms() : 0;
++  __atomic_store_n(&gLastWideScanMs, 0ULL, __ATOMIC_RELAXED);
+ #if SHENG_WIFI_ETHERNET
+   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
+ #else
+@@ -421,7 +424,7 @@
+     gRxTime.input += rx_now() - began;
+     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+     gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
+-    if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
++    if (error) { gRxErrors += count; gRxLastError = error; } else __atomic_fetch_add(&gRxFrames, count, __ATOMIC_RELAXED);
+   }
+   // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
+   // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
+@@ -775,8 +778,16 @@
+       const uint64_t now = continuous_ms();
+       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
+       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
+-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
++      // Avoid repeated off-channel sweeps on a healthy association.
++      // Never defer directed probes, weak links or empty-cache discovery.
++      const bool wide = !ssidLength && !frequencies && link == ShengWifiLinkUp;
++      const uint64_t last = __atomic_load_n(&gLastWideScanMs, __ATOMIC_RELAXED);
++      const bool cached = nw_wifi_bss_count() > 0;
++      const bool recent = wide && cached && st.signal_dbm < 0 && st.signal_dbm >= -70 &&
++                          last && now >= last && now - last < 30000;
++      if (recent || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, cached, mhz, frequencies, now)) {
+         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
++        if (!gCachedScan) return ENOMEM;
+         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
+         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
+@@ -786,6 +797,7 @@
+                                             frequencies ? mhz : nullptr, frequencies);
+       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+       if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
++      if (!merged && wide) __atomic_store_n(&gLastWideScanMs, now, __ATOMIC_RELAXED);
+       sheng_wifi_wake(); return 0; }
+     case kAssociate: {
+       assoc_parameters a{};
+@@ -1097,14 +1109,17 @@
+ // every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
+ void check_input() {
+   static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
+-  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+-  const bool moving = stats.packets_in != lastIn, offered = gRxFrames != lastFrames;
+-  lastIn = stats.packets_in; lastFrames = gRxFrames;
++  // V50 updates if_data on submission. Only downstream DLIL progress
++  // can distinguish a starved input worker from a healthy queue.
++  const uint64_t consumed = __atomic_load_n(&opd_en0_dlil_batches, __ATOMIC_RELAXED);
++  const uint32_t submitted = __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED);
++  const bool moving = consumed != lastIn, offered = submitted != lastFrames;
++  lastIn = consumed; lastFrames = submitted;
+   if (moving) {
+     if (stalled) { if (gStall.kicked) gStall.cleared++; log(6, "wifi-net: input moves again after %u s%s", stalled, gStall.kicked ? " and a kick" : ""); }
+     stalled = 0; gStall.kicked = false; return;
+   }
+-  if (!offered) return;   // nothing new handed over: an idle link, not a stall
++  if (!offered) { stalled = 0; gStall.kicked = false; return; }
+   if (++stalled > gStall.longest) gStall.longest = stalled;
+   if (stalled == 1) gStall.count++;
+   if (stalled > 3) return;   // reported and kicked twice; the per-ten-seconds line keeps the counts
