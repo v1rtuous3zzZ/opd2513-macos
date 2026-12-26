@@ -20,15 +20,19 @@ struct Probe {
 };
 
 int main(){
-    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(Up); p.check({Keyboard}); }
-    { Probe p; p.hold(Down); p.hold(Down|Up,1800); p.hold(Down); p.hold(Down|Up); p.check({Keyboard}); }
-    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Keyboard,Keyboard}); }
-    { Probe p; p.hold(Up); p.hold(Up|Down); p.hold(Down); p.hold(Up|Down); p.check({}); }
-    { Probe p; p.hold(Up|Down); p.hold(Down); p.check({}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(Up); p.check({Accessibility}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up,1800); p.hold(Down); p.hold(Down|Up); p.check({Accessibility}); }
+    { Probe p; p.hold(Down); p.hold(Down|Up); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Accessibility,Accessibility}); }
+    { Probe p; p.hold(Up); p.hold(Up|Down); p.hold(Down); p.hold(Up|Down); p.check({Accessibility}); }
+    { Probe p; p.hold(Up|Down); p.hold(Down); p.check({Accessibility}); }
+    { Probe p; p.hold(Down,20); p.hold(Down|Up); p.check({Accessibility}); }
+    { Probe p; p.hold(Down|Up,1400); p.hold(Down); p.hold(Down|Up); p.check({Accessibility}); }
+    { Probe p; p.keys.woke(); p.hold(Down|Up); p.hold(0); p.hold(Down|Up); p.check({Accessibility}); }
+    { Probe p; p.hold(Down|Up,20); p.check({}); }
     { Probe p; p.hold(Down); p.hold(0); p.hold(Up); p.check({Down,0,Up,0}); }
     { Probe p; p.hold(Down,20); p.check({}); }
     { Probe p; p.hold(Down); p.hold(Down|Up,20); p.hold(Down); p.check({Down,0}); }
-    { Probe p; p.hold(Down,900); p.hold(Down|Up); p.check({Down,0,Keyboard}); }
+    { Probe p; p.hold(Down,900); p.hold(Down|Up); p.check({Down,0,Accessibility}); }
     for (unsigned v : {Up,Down}) {
         Probe p; p.hold(v); p.check({v,0});
         Probe q; q.hold(v,1800); q.check({v,0});
@@ -41,7 +45,14 @@ int main(){
     { Probe p; p.hold(Up); p.hold(Up|Power); p.check({}); }
     { Probe p; p.keys.woke(); p.hold(Power,450); p.hold(0); p.hold(Power); p.check({Display}); }
     { Probe p; p.hold(Power); p.keys.woke(); p.hold(Power|Up); p.hold(Up); p.check({}); }
-    { Probe p; p.hold(Down,500); p.keys.woke(); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Down,0,Keyboard}); }
+    { Probe p; p.hold(Down,500); p.keys.woke(); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Down,0,Accessibility}); }
     { Probe p; p.keys.woke(); p.hold(0); p.hold(Power); p.hold(Power|Up); p.check({Lock}); }
-    std::puts("23 input sequences passed");
+    assert(accessibilityMenu.id==1 && accessibilityMenu.modifiers==12 && accessibilityMenu.keys[0]==62);
+    assert(lockScreen.id==1 && lockScreen.modifiers==9 && lockScreen.keys[0]==20);
+    assert(releaseShortcut.id==1 && !releaseShortcut.modifiers && !releaseShortcut.reserved);
+    for (unsigned i=0;i<6;i++) {
+        assert(!releaseShortcut.keys[i]);
+        if (i) assert(!accessibilityMenu.keys[i] && !lockScreen.keys[i]);
+    }
+    std::puts("27 input sequences and accessibility, lock and release reports passed");
 }

@@ -7,9 +7,19 @@
 namespace opd {
 enum : uint32_t {
     Power = 2, Up = 4, Down = 8,
-    Keyboard = 16, Display = 32, Lock = 64,
+    Accessibility = 16, Display = 32, Lock = 64,
     PollMs = 10, DebounceMs = 32, VolumeDelayMs = 250, LongPressMs = 1500
 };
+
+// Report ID 1 on NativeHidInput is a six-key boot keyboard. A zeroed
+// report with the same ID releases both the usage and all modifiers.
+struct ShortcutReport {
+    uint8_t id, modifiers, reserved, keys[6];
+};
+static_assert(sizeof(ShortcutReport)==9, "unexpected HID report size");
+constexpr ShortcutReport accessibilityMenu = {1, 0x0c, 0, {0x3e}}; // Option + Command + F5
+constexpr ShortcutReport lockScreen = {1, 0x09, 0, {0x14}}; // Control + Command + Q
+constexpr ShortcutReport releaseShortcut = {1, 0, 0, {}};
 
 class Buttons {
     uint32_t candidate = 0, stable = 0, first = 0, sent = 0;
@@ -52,13 +62,15 @@ public:
             if (!prev) {
                 first = stable;
                 began = changed;
-                // An initial two-key snapshot has no observable order.
+                // Both volume buttons may settle inside the same debounce window.
                 consumed = first != Power && first != Up && first != Down;
+                if (first == (Down | Up)) send(Accessibility);
             } else if (!consumed) {
-                // Latch every overlap, including a reversed or ambiguous chord,
+                // Latch every overlap, including an ambiguous power chord,
                 // until all keys are up. Never interpret a release as a new press.
                 consumed = true;
-                if (first == Down && prev == Down && stable == (Down | Up)) send(Keyboard);
+                if ((first == Down || first == Up) && prev == first && stable == (Down | Up))
+                    send(Accessibility);
                 if (first == Power && prev == Power && stable == (Power | Up) &&
                     changed - began < LongPressMs) send(Lock);
             }

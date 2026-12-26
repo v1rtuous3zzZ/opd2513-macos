@@ -44,7 +44,25 @@ jobs:
           python3 -B scripts/test-txpower52.py
           python3 -B scripts/monitor/test-link52.py
           bash -n scripts/desktop/wake51.sh
-          python3 -B scripts/desktop/osk/build.py "$RUNNER_TEMP/osk"
+          # V53 is dispatched manually on v53-desktop. Do not start a second
+          # keyboard agent or attempt to grant Accessibility on the runner.
+          install_root="$RUNNER_TEMP/osk/install/Library"
+          python3 -B scripts/desktop/openosk53.py "$RUNNER_TEMP/openosk53" \
+            --job "$install_root/LaunchAgents/org.erhai.osk.plist"
+          plutil -lint "$install_root/LaunchAgents/org.erhai.osk.plist"
+          python3 -B scripts/monitor/test-safari53.py
+          (
+            cd "$RUNNER_TEMP/openosk53"
+            swift test
+            bash scripts/bundle.sh
+            codesign --verify --strict build/OpenOSK.app
+            lipo build/OpenOSK.app/Contents/MacOS/OpenOSK -verify_arch arm64
+            build/OpenOSK.app/Contents/MacOS/OpenOSK --check-resources | grep -Fx 'QWERTY_OK'
+            build/OpenOSK.app/Contents/MacOS/OpenOSK --version | grep -Fx 'OpenOSK 0.5.0'
+            mkdir -p "$install_root/OPD2513"
+            cp -R build/OpenOSK.app "$install_root/OPD2513/"
+            cp LICENSE "$install_root/OPD2513/OpenOSK-license.txt"
+          )
           python3 -B scripts/host/test_android_relay.py
           include=overlays/UniXNU-iceland/package/power
           clang++ -std=c++17 -Wall -Wextra -Werror -I"$include" scripts/test-buttons.cpp -o "$RUNNER_TEMP/test-buttons"
@@ -98,9 +116,9 @@ jobs:
           cp "$RUNNER_TEMP/button-agent" "$out/button-agent"
           mkdir -p "$RUNNER_TEMP/osk/install/Library/OPD2513"
           cp "$RUNNER_TEMP/button-agent" "$RUNNER_TEMP/osk/install/Library/OPD2513/"
-          cp "$GITHUB_WORKSPACE/scripts/desktop/osk/LICENSE.txt" "$RUNNER_TEMP/osk/install/Library/OPD2513/osk-license.txt"
+          cp "$GITHUB_WORKSPACE/scripts/monitor/safari53.sh" "$RUNNER_TEMP/osk/install/Library/OPD2513/"
           cp "$GITHUB_WORKSPACE"/scripts/{monitor/link52.sh,desktop/wake51.sh} "$RUNNER_TEMP/osk/install/Library/OPD2513/"
-          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/osk/install" -czf "$out/desktop52.tar.gz" Library usr
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/osk/install" -czf "$out/desktop53.tar.gz" Library
       - name: Export native link only for local prelink
         uses: actions/upload-artifact@v4
         with:
@@ -109,6 +127,6 @@ jobs:
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.macho
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.json
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/button-agent
-            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/desktop52.tar.gz
+            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/desktop53.tar.gz
           if-no-files-found: error
           retention-days: 1

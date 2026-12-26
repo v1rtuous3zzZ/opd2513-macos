@@ -30,6 +30,16 @@ bool keyboardAPI() {
     return enabled && switching && setEnabled;
 }
 
+// Explicit desktop menu action only. The physical chord opens the system
+// accessibility chooser through NativeHidInput, even without this agent.
+bool toggleKeyboard() {
+    if (!setEnabled || !enabled || !switching || switching()) return false;
+    const bool visible = enabled();
+    if (!visible || geteuid() != 0)
+        setEnabled(!visible, false, true, true);
+    return true;
+}
+
 void display() {
     CGDirectDisplayID id = CGMainDisplayID();
     if (!id) return;
@@ -67,13 +77,7 @@ void changed(void *context, io_service_t service, natural_t message, void *) {
     uint32_t value;
     if (!readAction(service,value) || value == last) return;
     last = value;
-    if ((value & 255) == opd::Keyboard) {
-        if (access("/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard", X_OK) == 0) {
-            CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
-                CFSTR("org.opd2513.toggle"), nullptr, nullptr, true);
-        } else if (setEnabled && enabled && switching && !switching() && !enabled())
-            setEnabled(true, false, true, true);
-    } else if ((value & 255) == opd::Display) {
+    if ((value & 255) == opd::Display) {
         display();
     }
 }
@@ -82,6 +86,8 @@ void changed(void *context, io_service_t service, natural_t message, void *) {
 int main(int argc, char **argv) {
     const bool available = keyboardAPI();
     if (argc == 2 && !std::strcmp(argv[1],"--probe")) return available ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1],"--toggle-keyboard"))
+        return toggleKeyboard() ? 0 : 1;
     if (argc != 1) return 2;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeHidInput"));
     if (!service) return 0;
