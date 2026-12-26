@@ -1,3 +1,64 @@
+--- a/Sources/OpenOSKCore/LayoutStore.swift
++++ b/Sources/OpenOSKCore/LayoutStore.swift
+@@ -1,3 +1,9 @@
+ import Foundation
++
++let keyboardResources: Bundle = {
++    guard Bundle.main.bundleURL.pathExtension == "app" else { return Bundle.module }
++    let root = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/OpenOSK_OpenOSKCore.bundle")
++    return Bundle(url: root) ?? Bundle.main
++}()
+
+ /// Loads keyboard layouts from the bundled resources and from the user's
+@@ -15,5 +21,5 @@
+
+     public static func bundledLayouts() -> [KeyboardLayout] {
+-        guard let urls = Bundle.module.urls(
++        guard let urls = keyboardResources.urls(
+             forResourcesWithExtension: "json",
+             subdirectory: "Resources/Layouts"
+@@ -51,5 +57,5 @@
+
+     public static func bundledPanels() -> [KeyboardLayout] {
+-        guard let urls = Bundle.module.urls(
++        guard let urls = keyboardResources.urls(
+             forResourcesWithExtension: "json",
+             subdirectory: "Resources/Panels"
+--- a/Sources/OpenOSKCore/WordPredictor.swift
++++ b/Sources/OpenOSKCore/WordPredictor.swift
+@@ -38,5 +38,5 @@
+         for language in languages {
+             guard
+-                let url = Bundle.module.url(
++                let url = keyboardResources.url(
+                     forResource: language,
+                     withExtension: "txt",
+--- a/Sources/OpenOSKCore/ShellCompleter.swift
++++ b/Sources/OpenOSKCore/ShellCompleter.swift
+@@ -92,5 +92,5 @@
+     public func loadBundled() {
+         guard
+-            let url = Bundle.module.url(
++            let url = keyboardResources.url(
+                 forResource: "completions",
+                 withExtension: "json",
+--- a/Sources/OpenOSK/L10n.swift
++++ b/Sources/OpenOSK/L10n.swift
+@@ -2,7 +2,13 @@
+ import Foundation
+
++let localizedResources: Bundle = {
++    guard Bundle.main.bundleURL.pathExtension == "app" else { return Bundle.module }
++    let root = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/OpenOSK_OpenOSK.bundle")
++    return Bundle(url: root) ?? Bundle.main
++}()
++
+ /// Localized string lookup; the key doubles as the English fallback.
+ func L(_ key: String) -> String {
+-    Bundle.module.localizedString(forKey: key, value: key, table: nil)
++    localizedResources.localizedString(forKey: key, value: key, table: nil)
+ }
+ #endif
 --- a/Sources/OpenOSKCore/Preferences.swift
 +++ b/Sources/OpenOSKCore/Preferences.swift
 @@ -11,20 +11,20 @@
@@ -55,11 +116,13 @@
 +import OpenOSKCore
  #endif
  import Foundation
-@@ -32,4 +33,11 @@
+@@ -32,4 +33,13 @@
 
  #if canImport(AppKit)
 +if arguments.contains("--check-resources") {
-+    guard let layout = LayoutStore.bundledLayouts().first(where: { $0.id == "qwerty-us" }),
++    guard localizedResources.bundleURL.lastPathComponent == "OpenOSK_OpenOSK.bundle",
++          !LayoutStore.bundledPanels().isEmpty,
++          let layout = LayoutStore.bundledLayouts().first(where: { $0.id == "qwerty-us" }),
 +          layout.rows.flatMap({ $0 }).contains(where: { $0.label == "中/英" }),
 +          ShortcutParser.parse("ctrl+space")?.special == .space else { exit(2) }
 +    print("QWERTY_OK")

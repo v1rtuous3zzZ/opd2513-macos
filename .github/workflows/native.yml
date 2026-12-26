@@ -2,6 +2,11 @@ name: OPD2513 native source checks
 
 on:
   workflow_dispatch:
+    inputs:
+      desktop_only:
+        description: Build only the verified desktop update
+        type: boolean
+        default: false
   push:
     branches: [main, v43-integrated, v44-integrated, v45-integrated, v46-integrated, v47-integrated, v48-integrated, v49-integrated, v50-integrated, v51-integrated, v52-integrated]
 
@@ -55,6 +60,9 @@ jobs:
             cd "$RUNNER_TEMP/openosk53"
             swift test
             bash scripts/bundle.sh
+            # SwiftPM can mask a missing application resource by loading it
+            # from the absolute build directory. Test with that path absent.
+            mv .build "$RUNNER_TEMP/swiftpm-products"
             codesign --verify --strict build/OpenOSK.app
             lipo build/OpenOSK.app/Contents/MacOS/OpenOSK -verify_arch arm64
             build/OpenOSK.app/Contents/MacOS/OpenOSK --check-resources | grep -Fx 'QWERTY_OK'
@@ -78,7 +86,22 @@ jobs:
             plutil -lint "$RUNNER_TEMP/$profile/Library/LaunchAgents/org.unixnu.opd2513.buttons.plist"
             test -x "$RUNNER_TEMP/$profile/Library/OPD2513/button-agent"
           done
+      - name: Package a desktop-only repair
+        if: inputs.desktop_only
+        run: |
+          root="$RUNNER_TEMP/osk/install"
+          cp "$RUNNER_TEMP/button-agent" "$root/Library/OPD2513/"
+          cp scripts/{monitor/safari53.sh,monitor/link52.sh,desktop/wake51.sh} "$root/Library/OPD2513/"
+          COPYFILE_DISABLE=1 tar -C "$root" -czf "$RUNNER_TEMP/desktop53.tar.gz" Library
+      - uses: actions/upload-artifact@v4
+        if: inputs.desktop_only
+        with:
+          name: opd2513-desktop53
+          path: ${{ runner.temp }}/desktop53.tar.gz
+          if-no-files-found: error
+          retention-days: 1
       - name: Prepare the compiler
+        if: ${{ !inputs.desktop_only }}
         run: |
           if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
             echo DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer >> "$GITHUB_ENV"
@@ -91,6 +114,7 @@ jobs:
           done
           echo "$RUNNER_TEMP/llvm-tools" >> "$GITHUB_PATH"
       - name: Apply upstream patches in a clean checkout
+        if: ${{ !inputs.desktop_only }}
         run: |
           SKIP_UEFI_SUBMODULES=1 bash scripts/restore-workspace.sh "$RUNNER_TEMP/ws"
           git -C "$RUNNER_TEMP/ws/checkouts/UniXNU-iceland" apply "$GITHUB_WORKSPACE/patches/ci-no-firmware.patch"
@@ -102,8 +126,10 @@ jobs:
           python3 -B "$GITHUB_WORKSPACE/scripts/test-integrated.py" ../UniXNU-iceland
           python3 -B "$GITHUB_WORKSPACE/scripts/test-storage52.py" ../UniXNU-iceland
       - name: Compile Wi-Fi sources
+        if: ${{ !inputs.desktop_only }}
         run: bash scripts/build-wifi.sh "$RUNNER_TEMP"
       - name: Compile and link native XNU and device drivers without firmware or Apple kernelcache
+        if: ${{ !inputs.desktop_only }}
         run: |
           cd "$RUNNER_TEMP/ws/checkouts/UniXNU"
           export ICELAND_MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -120,6 +146,7 @@ jobs:
           cp "$GITHUB_WORKSPACE"/scripts/{monitor/link52.sh,desktop/wake51.sh} "$RUNNER_TEMP/osk/install/Library/OPD2513/"
           COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/osk/install" -czf "$out/desktop53.tar.gz" Library
       - name: Export native link only for local prelink
+        if: ${{ !inputs.desktop_only }}
         uses: actions/upload-artifact@v4
         with:
           name: opd2513-native-no-firmware

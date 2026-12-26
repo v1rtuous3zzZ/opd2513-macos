@@ -49,6 +49,10 @@ def verify(work):
     assert {'space','delete','return','left','right','up','down'} <= {k.get('special') for k in keys}
     assert [k['macro']['steps'] for k in keys if k.get('label')=='中/英']==[[{'shortcut':'ctrl+space'}]]
     assert 'QWERTY_OK' in (src/'OpenOSK/main.swift').read_text()
+    assert 'Contents/Resources/OpenOSK_OpenOSKCore.bundle' in (src/'OpenOSKCore/LayoutStore.swift').read_text()
+    assert 'Contents/Resources/OpenOSK_OpenOSK.bundle' in (src/'OpenOSK/L10n.swift').read_text()
+    for target in ('LayoutStore','WordPredictor','ShellCompleter'):
+        assert 'Bundle.module.url' not in (src/'OpenOSKCore'/(target+'.swift')).read_text()
     assert 'acceptsFirstMouse(for event: NSEvent?) -> Bool { true }' in (src/'OpenOSK/KeyboardView.swift').read_text()
     panel=(src/'OpenOSK/KeyboardPanel.swift').read_text()
     assert '.nonactivatingPanel' in panel and 'canBecomeKey: Bool { false }' in panel
