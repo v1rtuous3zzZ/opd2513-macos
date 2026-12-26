@@ -3,6 +3,10 @@ name: OPD2513 native source checks
 on:
   workflow_dispatch:
     inputs:
+      status_only:
+        description: Build just the three-reading tablet menu
+        type: boolean
+        default: false
       desktop_only:
         description: Build only the verified desktop update
         type: boolean
@@ -14,11 +18,36 @@ permissions:
   contents: read
 
 concurrency:
-  group: opd2513-checks-${{ github.ref }}
+  group: opd2513-checks-${{ github.ref }}${{ inputs.status_only && '-status' || '' }}
   cancel-in-progress: true
 
 jobs:
+  status:
+    if: inputs.status_only
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate temperature decoding and cross-build the ARM64 menu
+        shell: bash
+        run: |
+          flags=(-Os -fobjc-arc -Wall -mmacosx-version-min=14.0 -framework AppKit -framework IOKit)
+          clang "${flags[@]}" scripts/monitor/Bar53.m -o "$RUNNER_TEMP/host-test"
+          "$RUNNER_TEMP/host-test" --test
+          clang "${flags[@]}" -arch arm64 scripts/monitor/Bar53.m -o "$RUNNER_TEMP/Bar53"
+          codesign -f -s - --identifier local.opd2513.bar53 "$RUNNER_TEMP/Bar53"
+          codesign --verify --strict "$RUNNER_TEMP/Bar53"
+          lipo "$RUNNER_TEMP/Bar53" -verify_arch arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-bar53
+          path: ${{ runner.temp }}/Bar53
+          if-no-files-found: error
+          retention-days: 1
   native:
+    if: ${{ !inputs.status_only }}
     runs-on: macos-26
     timeout-minutes: 45
     env:
