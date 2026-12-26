@@ -36,7 +36,7 @@ diff --git a/tools/apply-ath12k-patches.py b/tools/apply-ath12k-patches.py
 index e5bacd9..b377c5e 100644
 --- a/tools/apply-ath12k-patches.py
 +++ b/tools/apply-ath12k-patches.py
-@@ -10,7 +10,10 @@ tree = root / "out/ath12k-src"
+@@ -10,7 +10,12 @@ tree = root / "out/ath12k-src"
  subprocess.run(["python3", str(root / "tools/fetch-sources.py"), "--check"], check=True)
  records = []
  patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
@@ -44,7 +44,9 @@ index e5bacd9..b377c5e 100644
 +           ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
 +           ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"]),
 +           ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
-+           ("ath12k-fast-scan-no-11d.patch", ["mac.c", "wmi.c"])]
++           ("ath12k-fast-scan-no-11d.patch", ["mac.c", "wmi.c"]),
++           ("opd-refill52.patch", ["dp_rx.c"]),
++           ("ath12k-sta-power.patch", ["mac.c", "core.h"])]
  for name, targets in patches:
      patch = root / "tools/patches" / name
      inputs = {}
@@ -179,3 +181,130 @@ index 0000000..c1e4b36
 + 	arg->repeat_probe_time = 0;
 + 	arg->probe_spacing_time = 0;
 + 	arg->idle_time = 0;
+diff --git a/tools/patches/ath12k-sta-power.patch b/tools/patches/ath12k-sta-power.patch
+new file mode 100644
+--- /dev/null
++++ b/tools/patches/ath12k-sta-power.patch
+@@ -0,0 +1,122 @@
++--- a/mac.c
+++++ b/mac.c
++@@ -3829,6 +3829,80 @@
++ 	return bw;
++ }
++
+++/* A new STA vdev can inherit the last AP's BSS config. Defer its
+++ * limit until association when the channel isn't available yet.
+++ */
+++static bool ath12k_mac_link_power_target(struct ath12k *ar,
+++					 struct ath12k_link_vif *arvif,
+++					 struct cfg80211_chan_def *def)
+++{
+++	if (ar->ab->hw_rev != ATH12K_HW_WCN7860_HW20 ||
+++	    arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA)
+++		return false;
+++
+++	if (ath12k_mac_vif_link_chan(arvif->ahvif->vif, arvif->link_id, def))
+++		def->chan = NULL;
+++
+++	return !def->chan || def->chan->band == NL80211_BAND_2GHZ ||
+++	       def->chan->band == NL80211_BAND_5GHZ;
+++}
+++
+++static void ath12k_mac_apply_link_power(struct ath12k *ar,
+++					struct ath12k_link_vif *arvif,
+++					int requested, bool assoc)
+++{
+++	struct cfg80211_chan_def def = {};
+++	int limit = requested;
+++	int ret;
+++
+++	if (!ath12k_mac_link_power_target(ar, arvif, &def)) {
+++		if (assoc)
+++			return;
+++		goto radio;
+++	}
+++
+++	if (!def.chan) {
+++		if (requested <= 0 || requested == INT_MAX)
+++			return;
+++		ar->opd_sta_fallback = true;
+++		goto radio;
+++	}
+++
+++	/* VDEV takes whole dBm. Never exceed either channel ceiling. */
+++	limit = min(def.chan->max_reg_power, def.chan->max_power);
+++	if (requested > 0 && requested != INT_MAX)
+++		limit = min(limit, requested);
+++	/* No usable ceiling. Keep the last restriction intact. */
+++	if (limit <= 0 || limit == INT_MAX)
+++		return;
+++
+++	/* If a previous command failed, the radio still enforces
+++	 * that fallback during the VDEV write.
+++	 */
+++
+++	ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+++					    WMI_VDEV_PARAM_TX_PWRLIMIT, limit);
+++	if (!ret) {
+++		/* A failed command can leave a lower radio cap across joins.
+++		 * Reconcile all links before dropping the fallback vote. */
+++		if (ar->opd_sta_fallback) {
+++			arvif->txpower = limit;
+++			if (ath12k_mac_txpower_recalc(ar))
+++				return;
+++			ar->opd_sta_fallback = false;
+++		}
+++		arvif->txpower = NL80211_TX_POWER_AUTOMATIC;
+++		return;
+++	}
+++
+++	ar->opd_sta_fallback = true;
+++	ath12k_warn(ar->ab, "vdev %d power limit %d failed (%d), using pdev\n",
+++		    arvif->vdev_id, limit, ret);
+++radio:
+++	arvif->txpower = limit;
+++	ath12k_mac_txpower_recalc(ar);
+++}
+++
++ static void ath12k_bss_assoc(struct ath12k *ar,
++ 			     struct ath12k_link_vif *arvif,
++ 			     struct ieee80211_bss_conf *bss_conf)
++@@ -3952,6 +4026,8 @@
++
++ 	arvif->is_up = true;
++ 	arvif->rekey_data.enable_offload = false;
+++	/* A reconnect need not trigger BSS_CHANGED_TXPOWER. */
+++	ath12k_mac_apply_link_power(ar, arvif, bss_conf->txpower, true);
++
++ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
++ 		   "mac vdev %d up (associated) bssid %pM aid %d\n",
++@@ -4907,8 +4983,7 @@
++ 		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac vdev_id %i txpower %d\n",
++ 			   arvif->vdev_id, info->txpower);
++
++-		arvif->txpower = info->txpower;
++-		ath12k_mac_txpower_recalc(ar);
+++		ath12k_mac_apply_link_power(ar, arvif, info->txpower, false);
++ 	}
++
++ 	if (changed & BSS_CHANGED_MCAST_RATE &&
++@@ -10400,7 +10475,8 @@
++ 		break;
++ 	}
++
++-	if (link_conf)
+++	if (link_conf && !ath12k_mac_link_power_target(ar, arvif,
+++						       &(struct cfg80211_chan_def){}))
++ 		arvif->txpower = link_conf->txpower;
++ 	else
++ 		arvif->txpower = NL80211_TX_POWER_AUTOMATIC;
++--- a/core.h
+++++ b/core.h
++@@ -644,6 +644,7 @@
++ 	u32 max_tx_power;
++ 	u32 txpower_limit_2g;
++ 	u32 txpower_limit_5g;
+++	bool opd_sta_fallback;
++ 	u32 txpower_scale;
++ 	u32 power_scale;
++ 	u32 chan_tx_pwr;

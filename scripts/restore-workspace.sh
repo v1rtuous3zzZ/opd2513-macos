@@ -84,6 +84,8 @@ git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v46.pat
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v47.patch"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v50.patch"
 git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v51.patch"
+git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-v52.patch"
+git -C "$CHECKOUTS_DIR/UniXNU-iceland" apply "$REPO_ROOT/scripts/iceland-storage52.patch"
 cp -a "$REPO_ROOT/overlays/UniXNU/." "$CHECKOUTS_DIR/UniXNU/"
 cp -a "$REPO_ROOT/overlays/UniXNU-iceland/." "$CHECKOUTS_DIR/UniXNU-iceland/"
 cp "$CHECKOUTS_DIR/UniXNU-iceland/package/power/OpdButtons.h" "$CHECKOUTS_DIR/UniXNU-sheng/drivers/ShengHidInput/"

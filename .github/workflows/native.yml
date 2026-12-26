@@ -3,7 +3,7 @@ name: OPD2513 native source checks
 on:
   workflow_dispatch:
   push:
-    branches: [main, v43-integrated, v44-integrated, v45-integrated, v46-integrated, v47-integrated, v48-integrated, v49-integrated, v50-integrated, v51-integrated]
+    branches: [main, v43-integrated, v44-integrated, v45-integrated, v46-integrated, v47-integrated, v48-integrated, v49-integrated, v50-integrated, v51-integrated, v52-integrated]
 
 permissions:
   contents: read
@@ -40,7 +40,9 @@ jobs:
             clang++ -std=c++17 -Wall -Werror "$suite" -o "$RUNNER_TEMP/keytest"
             "$RUNNER_TEMP/keytest"
           done
-          bash -n scripts/monitor/link51.sh
+          bash -n scripts/monitor/link52.sh
+          python3 -B scripts/test-txpower52.py
+          python3 -B scripts/monitor/test-link52.py
           bash -n scripts/desktop/wake51.sh
           python3 -B scripts/desktop/osk/build.py "$RUNNER_TEMP/osk"
           python3 -B scripts/host/test_android_relay.py
@@ -80,6 +82,7 @@ jobs:
           ./unixnu tree
           python3 -B "$GITHUB_WORKSPACE/scripts/monitor/test-input-thermal.py" ../UniXNU-iceland
           python3 -B "$GITHUB_WORKSPACE/scripts/test-integrated.py" ../UniXNU-iceland
+          python3 -B "$GITHUB_WORKSPACE/scripts/test-storage52.py" ../UniXNU-iceland
       - name: Compile Wi-Fi sources
         run: bash scripts/build-wifi.sh "$RUNNER_TEMP"
       - name: Compile and link native XNU and device drivers without firmware or Apple kernelcache
@@ -96,8 +99,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/osk/install/Library/OPD2513"
           cp "$RUNNER_TEMP/button-agent" "$RUNNER_TEMP/osk/install/Library/OPD2513/"
           cp "$GITHUB_WORKSPACE/scripts/desktop/osk/LICENSE.txt" "$RUNNER_TEMP/osk/install/Library/OPD2513/osk-license.txt"
-          cp "$GITHUB_WORKSPACE"/scripts/{monitor/link51.sh,desktop/wake51.sh} "$RUNNER_TEMP/osk/install/Library/OPD2513/"
-          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/osk/install" -czf "$out/desktop51.tar.gz" Library usr
+          cp "$GITHUB_WORKSPACE"/scripts/{monitor/link52.sh,desktop/wake51.sh} "$RUNNER_TEMP/osk/install/Library/OPD2513/"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/osk/install" -czf "$out/desktop52.tar.gz" Library usr
       - name: Export native link only for local prelink
         uses: actions/upload-artifact@v4
         with:
@@ -106,6 +109,6 @@ jobs:
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.macho
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/kernel.json
             ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/button-agent
-            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/desktop51.tar.gz
+            ${{ runner.temp }}/ws/checkouts/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/kernel/desktop52.tar.gz
           if-no-files-found: error
           retention-days: 1

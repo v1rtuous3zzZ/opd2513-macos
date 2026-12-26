@@ -57,7 +57,7 @@ def build(work):
                 CFBundleName=TITLE['en'], CFBundlePackageType='APPL', LSMinimumSystemVersion='14.0', LSUIElement=True,
                 InputMethodType='palette', ComponentInvisibleInSystemUI=True, InputMethodConnectionName=f'{IDENTIFIER}_Connection',
                 InputMethodServerControllerClass='TouchKeyboardController', tsInputMethodCharacterRepertoireKey=['Latn'])
-    info.update(CFBundleVersion='51', CFBundleShortVersionString='1.0')
+    info.update(CFBundleVersion='52', CFBundleShortVersionString='1.0')
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     for language, title in TITLE.items():
         strings = app / f'Contents/Resources/{language}.lproj/InfoPlist.strings'

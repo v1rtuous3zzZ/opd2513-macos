@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -16,6 +17,77 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
 #define ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define ERHAI_OSK_HID_USAGE_GD_KEYBOARD 0x06u
 
+#define ERHAI_OSK_HID_PAGE_KEYBOARD 0x07u
+#define ERHAI_OSK_HID_USAGE_A 0x04u
+
+// HID 1.11 section 6.2.2. A pen may advertise a keyboard just for its button.
+// Look for keyboard A in a data Input, either explicitly or in an array's usage range.
+static inline bool erhai_osk_types_letters(const uint8_t *d, size_t length) {
+    if (!d) return false;
+    const uint32_t a = (ERHAI_OSK_HID_PAGE_KEYBOARD << 16) | ERHAI_OSK_HID_USAGE_A;
+    struct ReportState { uint32_t page, count, bits; };
+    struct ReportState state = {0, 0, 0}, saved[16];
+    uint32_t minimum = UINT32_MAX;
+    uint64_t usages = 0, firstA = UINT64_MAX;
+    size_t depth = 0;
+    bool found = false;
+    for (size_t i = 0; i < length;) {
+        const uint8_t prefix = d[i++];
+        if (prefix == 0xfe) { // Long item: byte count, tag, payload.
+            if (length - i < 2) return false;
+            const size_t count = d[i];
+            i += 2;
+            if (count > length - i) return false;
+            i += count;
+            continue;
+        }
+        const size_t size = (prefix & 3u) == 3u ? 4u : prefix & 3u;
+        if (size > length - i) return false;
+        uint32_t value = 0;
+        for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i++] << (8 * k);
+        // Extended usages carry their own page. Bind short usages at declaration.
+        const uint32_t usage = size == 4 ? value : (state.page << 16) | value;
+        switch (prefix & 0xfcu) {
+            case 0x04:
+                if (value > 0xffffu) return false;
+                state.page = value;
+                break;
+            case 0x74: state.bits = value; break;
+            case 0x94: state.count = value; break;
+            case 0xa4: // Push
+                if (depth == sizeof(saved) / sizeof(saved[0])) return false;
+                saved[depth++] = state;
+                break;
+            case 0xb4: // Pop
+                if (!depth) return false;
+                state = saved[--depth];
+                break;
+            case 0x08:
+                if (usage == a && firstA == UINT64_MAX) firstA = usages;
+                ++usages;
+                break;
+            case 0x18: minimum = usage; break;
+            case 0x28:
+                if (minimum > usage || (minimum >> 16) != (usage >> 16)) return false;
+                if (minimum <= a && a <= usage && firstA == UINT64_MAX)
+                    firstA = usages + (a - minimum);
+                usages += (uint64_t)usage - minimum + 1u;
+                minimum = UINT32_MAX;
+                break;
+            case 0x80: // Variable inputs consume one usage per field; arrays allow the entire range.
+                if (state.count && state.bits && size && !(value & 1u) && firstA != UINT64_MAX &&
+                    (!(value & 2u) || firstA < state.count)) found = true;
+                break;
+        }
+        if ((prefix & 0x0cu) == 0) {
+            usages = 0;
+            firstA = UINT64_MAX;
+            minimum = UINT32_MAX;
+        }
+    }
+    return found && !depth;
+}
+
 // Classify an IOHIDDevice as an external physical keyboard. The tablet's own HID services publish Built-In
 // (the pogo cover's keyboard is tracked through ErhaiKeyboard's erhai-keyboard-attached instead), software
 // keyboards must not hide the on-screen keyboard, and composite non-keyboard HID devices (such as BLE
@@ -26,8 +98,9 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
                                                   uint32_t productId,
                                                   const char *transport,
                                                   uint32_t primaryUsagePage,
-                                                  uint32_t primaryUsage) {
-    if (builtIn) return false;
+                                                  uint32_t primaryUsage,
+                                                  bool typesLetters) {
+    if (builtIn || !typesLetters) return false;
     if (primaryUsagePage != ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP ||
         primaryUsage != ERHAI_OSK_HID_USAGE_GD_KEYBOARD) {
         return false;

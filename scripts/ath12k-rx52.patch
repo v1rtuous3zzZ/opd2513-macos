@@ -1,0 +1,76 @@
+--- a/src/nw_netdev.c
++++ b/src/nw_netdev.c
+@@ -337,11 +337,19 @@
+   __atomic_fetch_add(&dev->stats.tx_packets, packets, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&dev->stats.tx_bytes, bytes, __ATOMIC_RELAXED);
+ }
+-int netif_receive_skb(struct sk_buff *skb) {
++static int opd_receive_one(struct sk_buff *skb) {
+   struct net_device *dev = skb->dev;
+   if (dev && dev->input) return dev->input(dev, skb);
+   if (dev) __atomic_fetch_add(&dev->stats.rx_dropped, 1, __ATOMIC_RELAXED);
+   kfree_skb(skb); return -ENODEV;
++}
++/* A standalone packet has no enclosing NAPI list to flush it. Preserve
++ * the batched path below; input consumes skb even on an error. */
++int netif_receive_skb(struct sk_buff *skb) {
++  struct net_device *dev = skb->dev;
++  int status = opd_receive_one(skb);
++  if (!status && dev && dev->input_flush) dev->input_flush(dev);
++  return status;
+ }
+ int netif_rx(struct sk_buff *skb) { return netif_receive_skb(skb); }
+ struct sk_buff *skb_gso_segment(struct sk_buff *skb, netdev_features_t features) {
+@@ -355,7 +363,7 @@
+     struct net_device *dev = skb->dev;
+     if (last && last != dev && last->input_flush) last->input_flush(last);
+     last = dev;
+-    skb_list_del_init(skb); netif_receive_skb(skb);
++    skb_list_del_init(skb); opd_receive_one(skb);
+   }
+   if (last && last->input_flush) last->input_flush(last);
+ }
+diff --git a/tools/patches/opd-refill52.patch b/tools/patches/opd-refill52.patch
+new file mode 100644
+--- /dev/null
++++ b/tools/patches/opd-refill52.patch
+@@ -0,0 +1,39 @@
++--- a/dp_rx.c
+++++ b/dp_rx.c
++@@ -63,6 +63,9 @@
++ 	spin_unlock_bh(&dp->rx_desc_lock);
++ }
++
+++/* Single OPD2513 radio. Pass scalar observations to the board, never ring pointers. */
+++extern void opd_wifi_refill(u32 free_before, u32 posted, u32 missing);
+++
++ /* Returns number of Rx buffers replenished */
++ int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
++ 				struct dp_rxdma_ring *rx_ring,
++@@ -80,6 +83,8 @@
++ 	struct ath12k_rx_desc_info *rx_desc;
++ 	enum hal_rx_buf_return_buf_manager mgr = dp->hal->hal_params->rx_buf_rbm;
++
+++	int requested;
+++
++ 	req_entries = min(req_entries, rx_ring->bufs_max);
++
++ 	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
++@@ -93,6 +98,7 @@
++ 		req_entries = num_free;
++
++ 	req_entries = min(num_free, req_entries);
+++	requested = req_entries;
++ 	num_remain = req_entries;
++
++ 	if (!num_remain)
++@@ -164,6 +170,9 @@
++
++ 	spin_unlock_bh(&srng->lock);
++
+++	if (rx_ring == &dp->rx_refill_buf_ring)
+++		opd_wifi_refill(num_free, req_entries - num_remain,
+++				requested - (req_entries - num_remain));
++ 	return req_entries - num_remain;
++ }
++ EXPORT_SYMBOL(ath12k_dp_rx_bufs_replenish);

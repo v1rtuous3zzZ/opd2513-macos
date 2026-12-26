@@ -14,6 +14,8 @@ apply_once() {
 }
 apply_once "$SHENG" "$GITHUB_WORKSPACE/scripts/iceland-wifi.patch"
 apply_once "$ATH_DIR" "$GITHUB_WORKSPACE/scripts/ath12k-power.patch"
+apply_once "$ATH_DIR" "$GITHUB_WORKSPACE/scripts/ath12k-rx52.patch"
+python3 -B "$GITHUB_WORKSPACE/scripts/test-rx52.py" "$ATH_DIR"
 # WCN7860 hw2.0 patches apply after preparation. The pinned 61c3fac has no AWDL RX hook.
 PEACH_SRC="$RUNNER_TEMP/peach-source"
 PEACH_REV=a265cd91e8c7e2fa91e17a23e35970b850ce392b
@@ -48,3 +50,8 @@ PYTHONPATH="$RUNNER_TEMP/ws/checkouts/UniXNU/scripts" \
     "$RUNNER_TEMP/ws/ath12k-wifi-macos27" "$PEACH"
 grep -q 'PCI_VDEVICE(QCOM, WCN7860_DEVICE_ID)' "$ATH_DIR/out/ath12k-src/wifi7/pci.c"
 grep -q 'WCN7860/hw2.0' "$ATH_DIR/out/ath12k-src/wifi7/hw.c"
+
+grep -q opd_wifi_refill "$ATH_DIR/out/ath12k-src/dp_rx.c"
+grep -q ath12k_mac_apply_link_power "$ATH_DIR/out/ath12k-src/mac.c"
+grep -q opd_sta_fallback "$ATH_DIR/out/ath12k-src/core.h"
+python3 -B "$GITHUB_WORKSPACE/scripts/test-txpower52.py" --prepared "$ATH_DIR/out/ath12k-src/mac.c"

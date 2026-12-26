@@ -277,6 +277,8 @@ uint32_t gSystemAsleep,gDisplayOff,gClamshellDark;
     panel,'extern "C" bool iceland_panel_dark(void) {','extern "C" void iceland_backlight_sleep') + r'''
 namespace radioTest {
 bool gPower=true, gSleepRadioOff=false, gLinkSuppressed=false;
+''' + span(wifi,'struct RadioEvents {','int gAssocResult') + r'''
+
 constexpr int NW_STA_OFF=9, kEvPowerChanged=1;
 int gAir, delay, waited, wakes;
 unsigned gScanning=0;
@@ -302,8 +304,11 @@ void run(){
         iceland_wifi_net_sleep(true);iceland_wifi_net_sleep(true);
         assert(gPower && gSleepRadioOff && gLinkSuppressed);
         assert(waited==std::min(ms,2000) && wakes==1+waited/10);
+        assert(gRadio.timeouts==unsigned(ms>2000));
+        assert(gRadio.sleeps==gRadio.wakes+1);
         iceland_wifi_net_sleep(false);
         assert(!gSleepRadioOff && !gLinkSuppressed && gPower && wakes==2+waited/10);
+        assert(gRadio.sleeps==gRadio.wakes && gRadio.generation==2*gRadio.wakes);
         assert(steps==std::vector<int>({1,2,3,4,5,6}));
     }
     steps.clear();cycleEnabled=0;
@@ -939,6 +944,9 @@ assert series.count('iceland-dlil-progress.patch') == 1
 dlil = additions(patches/'iceland-dlil-progress.patch')
 assert dlil.count('if (opd_dlil_owns_stats(ifp))')==2
 assert 'if (!gCachedScan) return ENOMEM;' in wifi
+runtime = (pkg / "wifi/IcelandWifiRuntime.cpp").read_text()
+for hook in ('boot_cpu_kick', 'boot_kthread_report', 'gStall.kicked'):
+    assert hook not in wifi and hook not in runtime
 # Exercise the production owner predicate, delayed callback and stall policy.
 watch = r"""
 #include <cstdint>
@@ -950,34 +958,69 @@ struct If { unsigned if_capabilities; } device={1},other={1},legacy={0};
 using ifnet_t=If*;
 constexpr unsigned IFCAP_SKYWALK=1;
 ifnet_t gIf=&device;
-struct ifnet_stats_param { uint64_t packets_in; };
+struct ifnet_stats_param { uint64_t packets_in, packets_out; };
 uint64_t received;
-void ifnet_stat(ifnet_t, ifnet_stats_param *p){p->packets_in=received;}
+bool failed;
+int ifnet_stat(ifnet_t, ifnet_stats_param *p){p->packets_in=received;return failed;}
+struct IOService {
+  static IOService *getServiceRoot(){static IOService s;return &s;}
+  void setProperty(const char *k,void *,unsigned n){assert(!strcmp(k,"OPDWifiHistory") && n==12304);}
+};
+constexpr unsigned NW_STA_UP=3;
+struct nw_wifi_status {uint32_t state, freq_mhz;};
+uint32_t gRxNoBuffer;
+uint32_t opd_wifi_msi_count(){return 12;}
+uint64_t continuous_ms(){return 77000;}
 using thread_call_param_t=void*;
 bool gPower=true,gSleepRadioOff=false;
 unsigned gScanning, completions;
 const int kEvScanDone=1;
 void post_event(int,void*,int){++completions;}
 """ + span(wifi,'extern "C" ifnet_t opd_wifi_direct_ifnet(void) {','// Called once the module') + span(dlil,'static inline bool','}') + "}\n" + span(wifi,'void cached_scan_done(', 'void on_connect_done(') + r"""
-struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;
-int boot_kthread_report(const char*, char*, unsigned) {return 1;}
-unsigned boot_cpu_kick(char *out, unsigned) {out[0]=0; return 1;}
-void log(int, const char*, ...) {}
-""" + span(wifi,'void check_input() {','// IOKit') + r"""
+""" + span(wifi, 'struct RadioEvents {', 'int gAssocResult') + span(wifi, 'struct Kinds {', '// Receive measurements') + span(wifi,'struct InputProgress {', '// IOKit') + span(wifi,'extern "C" void opd_wifi_refill(uint32_t freeBefore, uint32_t posted, uint32_t missing) {','// Rows for the board log') + r"""
 int main(){
     assert(opd_dlil_owns_stats(&device) && !opd_dlil_owns_stats(&other) && opd_dlil_owns_stats(&legacy));
     gScanning=1;cached_scan_done(nullptr,nullptr);assert(gScanning && !completions);
     gScanning=0;cached_scan_done(nullptr,nullptr);assert(completions==1);
     gSleepRadioOff=true;cached_scan_done(nullptr,nullptr);assert(completions==1);
-    for(int i=0;i<5;i++){++gRxFrames;++received;check_input();}
-    assert(!gStall.count);
-    for(int i=0;i<6;i++){++gRxFrames;check_input();}
-    assert(gStall.kicks==2 && gStall.count==1);
-    ++received;check_input();
-    assert(gStall.cleared==1);
-    for(int i=0;i<4;i++){++gRxFrames;check_input();check_input();}
-    assert(gStall.kicks==2);
-    puts("PASS: V51 independent en0 dequeue, bounded stall recovery, idle gaps");
+    gSleepRadioOff=false;
+    nw_wifi_status up{NW_STA_UP,5240};
+    for(unsigned n=0;n<15;++n)sample_input(up,n,gRadio.generation);
+    assert(gHistory.count==3 && !gHistory.data[2][22]);
+    ++gRxFrames;sample_input(up,16,gRadio.generation);
+    ++gRxFrames;sample_input(up,17,gRadio.generation);
+    assert(gHistory.count==4 && gHistory.data[3][22]==1);
+    assert(!gHistory.data[3][23]);
+    ++received;sample_input(up,20,gRadio.generation);
+    assert(gHistory.data[4][23]==1);
+    InputProgress q{};
+    q.observe(true,1,1,0); q.observe(true,1,2,0); q.observe(true,2,3,0);
+    assert(!q.gaps && !q.streak);
+    q.observe(true,2,4,0); q.observe(false,2,5,0); q.observe(true,2,6,0);
+    assert(!q.gaps && !q.streak);
+    q.observe(true,2,UINT32_MAX,0);q.observe(true,2,1,0);
+    assert(!q.gaps && !q.streak);
+    for(int i=0;i<20;i++){q.observe(true,2,2+i,0);q.observe(true,2,2+i,0);}
+    assert(!q.gaps);
+    q.observe(true,2,100,0);q.observe(true,2,101,0);
+    q.observe(true,2,101,0);q.observe(true,2,101,2);
+    assert(q.gaps==1 && q.resumed==1);
+    sample_input(up,25,999);assert(gHistory.count==5);
+    failed=true;sample_input(up,25,gRadio.generation);assert(gHistory.count==5);failed=false;
+    uint8_t frame[42]={};frame[12]=8;frame[13]=6;
+    for(unsigned n=0;n<14;++n)note_frame(frame,n,false);
+    note_frame(frame,42,true);note_frame(frame,42,false);
+    frame[13]=0;frame[14]=0x45;frame[23]=17;frame[35]=67;frame[37]=68;
+    note_frame(frame,41,false);note_frame(frame,42,false);
+    assert(gKindsIn.dhcp==1 && gKindsIn.arp==1 && gKindsOut.arp==1);
+    opd_wifi_refill(127,23,2);opd_wifi_refill(99,21,0);
+    radioBoundary();sample_input(up,26,gRadio.generation);
+    assert(gHistory.count==6 && gHistory.data[5][1]==1 && gHistory.data[5][3]==5240);
+    assert(gHistory.data[5][18]==2 && gHistory.data[5][19]==99 && gHistory.data[5][21]==2);
+    for(unsigned n=0;n<132;n++){gRxFrames=n;sample_input(up,n*5,gRadio.generation);}
+    assert(gHistory.count==128 && gHistory.next<128);
+    assert(gHistory.data[(gHistory.next+127)%128][12]==131);
+    puts("PASS: independent DLIL progress, inactivity, disconnect, counter reset, refill and history wrap");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

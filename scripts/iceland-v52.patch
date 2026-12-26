@@ -1,0 +1,419 @@
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -66,8 +66,8 @@
+
+ // (the header declares it without C linkage; the symbol is the C one)
+ extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+-extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
+-extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
++extern "C" uint32_t opd_wifi_msi_count(void);
++extern "C" void opd_wifi_refill(uint32_t freeBefore, uint32_t posted, uint32_t missing);
+
+ namespace {
+
+@@ -179,7 +179,16 @@
+ // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
+ bool gRxProfile;
+ struct { uint64_t alloc, copy, input; } gRxTime;
+-struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
++// One writer (trafficLog) for the history. Event counters have independent producers.
++struct RadioEvents {
++  uint32_t joins, losses, reason, sleeps, wakes, timeouts, generation;
++  uint32_t ingress, refillCalls, freeBefore, posted, shortPosts;
++};
++RadioEvents gRadio;
++inline uint32_t sample52(const uint32_t &value) { return __atomic_load_n(&value, __ATOMIC_RELAXED); }
++inline void bump52(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
++inline void radioBoundary() { __atomic_add_fetch(&gRadio.generation, 1u, __ATOMIC_RELEASE); }
++
+ int gAssocResult = kAssocPending;
+ bool gAssocModern;
+ bool gJoinPending;
+@@ -291,6 +300,8 @@
+   if (result == NW_RES_OK && snapshot.state != NW_STA_UP) {
+     log(6, "wifi-net: ignore authorization without an active link"); return;
+   }
++  if (result == NW_RES_OK) bump52(gRadio.joins);
++  radioBoundary();
+   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+   log(6, "wifi-net: join finished: module result %d", result);
+@@ -304,6 +315,9 @@
+   }
+ }
+ void on_link_lost(int reason) {
++  __atomic_store_n(&gRadio.reason, static_cast<uint32_t>(reason), __ATOMIC_RELAXED);
++  bump52(gRadio.losses);
++  radioBoundary();
+   log(6, "wifi-net: link lost: reason %d", reason);
+   gAssocResult = kAssocFailed;
+   post_link_down(true, reason);
+@@ -314,41 +328,22 @@
+   event.noise = static_cast<uint16_t>(-95); event.snr = status->signal_dbm > -95 ? status->signal_dbm + 95 : 0;
+   post_event(kEvLinkChanged, &event, sizeof event);
+ }
+-// What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
+-// ones of each direction, and per-kind counts for the traffic line.
++// Classify only. Do not log peer addresses, DHCP options or transaction IDs.
+ struct Kinds { uint32_t arp, ip4, dhcp, ip6, other; } gKindsIn, gKindsOut;
+ void note_frame(const uint8_t *e, size_t n, bool out) {
+-  Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
+-  if (type == 0x0806) {
+-    k.arp++; static unsigned shown[2];
+-    if (n >= 42 && shown[out]++ < 12) log(6, "wifi-net: arp %s op %u %u.%u.%u.%u asks %u.%u.%u.%u", dir, e[21], e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41]);
+-    return; }
+-  if (type == 0x86dd) { k.ip6++; return; }
+-  if (type != 0x0800 || n < 34) { k.other++; return; }
+-  k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
+-  if (ip[9] != 17 || n < 14 + ihl + 8) return;
+-  const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
+-  if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
+-  k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
+-  for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
+-  static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)
+-    log(6, "wifi-net: dhcp %s type %u xid %02x%02x%02x%02x flags %02x%02x to %02x:%02x:%02x:%02x:%02x:%02x yiaddr %u.%u.%u.%u", dir, msg, b[4], b[5], b[6], b[7], b[10], b[11],
+-        e[0], e[1], e[2], e[3], e[4], e[5], b[16], b[17], b[18], b[19]);
+-  // An offer or acknowledgement: the network settings the server hands out (mask, router, name servers, lease), to tell a server that
+-  // gives no IPv4 name server from a client that drops one.
+-  if (out || (msg != 2 && msg != 5)) return;
+-  char opts[124]; int at = 0;   // fits the 160-byte log line
+-  for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
+-    if (!b[o]) continue;
+-    const unsigned code = b[o], len = b[o + 1]; const uint8_t *v = b + o + 2;
+-    if (o + 2 + len > bl) break;
+-    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4)
+-      for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4)
+-        at += snprintf(opts + at, sizeof opts - at, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
+-    else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
+-    else at += snprintf(opts + at, sizeof opts - at, " %u", code);
+-  }
+-  log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
++  Kinds &k = out ? gKindsOut : gKindsIn;
++  const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0;
++  if (type == 0x0806) { bump52(k.arp); return; }
++  if (type == 0x86dd) { bump52(k.ip6); return; }
++  if (type != 0x0800 || n < 34) { bump52(k.other); return; }
++  bump52(k.ip4);
++  const uint8_t *ip = e + 14;
++  const unsigned ihl = (ip[0] & 15u) * 4;
++  if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17 || n < 14 + ihl + 8 ||
++      (ip[6] & 31) || ip[7]) return;
++  const uint8_t *udp = ip + ihl;
++  const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
++  if ((sp == 67 && dp == 68) || (sp == 68 && dp == 67)) bump52(k.dhcp);
+ }
+ // Receive measurements (log-wifi=1; nothing is read or counted without it).
+ inline uint64_t rx_now() { return gRxProfile ? mach_absolute_time() : 0; }
+@@ -469,6 +464,7 @@
+   if (!gIf) __atomic_store_n(&gIf, sheng_ethernet_ifnet(), __ATOMIC_RELEASE);
+ #endif
+   if (!gIf || length < 14) return;
++  bump52(gRadio.ingress);
+   // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a chain (a frame larger
+   // than one cluster, or no large cluster free): each buffer gets only what fits in it. Setting the whole length on the first one (as
+   // before) let the stack read past that buffer's end (i469: a data abort in m_copydata reading across a page).
+@@ -479,7 +475,7 @@
+     // Hand already received packets to the input thread before retrying once.
+     flush_rx(); gRxAllocRetries++; m = allocate_rx(length + Align);
+   }
+-  if (!m) { gRxNoBuffer++; return; }
++  if (!m) { bump52(gRxNoBuffer); return; }
+   const uint64_t allocated = rx_now();
+   if (length > gRxLongest) gRxLongest = static_cast<uint32_t>(length);
+   if (mbuf_next(m)) gRxChains++;
+@@ -491,7 +487,7 @@
+     if (reader(context, done, mbuf_data(n), take)) { done = 0; break; }
+     mbuf_setlen(n, take); done += take; first = false;
+   }
+-  if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
++  if (done != length) { bump52(gRxNoBuffer); mbuf_freem(m); return; }
+   gRxTime.alloc += allocated - began; gRxTime.copy += rx_now() - allocated;
+   // What the frame is, read from the copy and not a second time from the module's buffer: that one is device memory, which this
+   // board maps uncached for the CPU. The first buffer holds the whole frame unless it took a chain.
+@@ -521,7 +517,7 @@
+     else note_packet(m, length, mbuf_read, true);
+     // Return ENOBUFS when the TX queue is full so TCP/BSD backs off cleanly instead of aborting uploads.
+     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) {
+-      if (gTxRefused++ < 8) log(6, "wifi-net: tx queue full -> ENOBUFS");
++      if (__atomic_fetch_add(&gTxRefused, 1u, __ATOMIC_RELAXED) < 8) log(6, "wifi-net: tx queue full -> ENOBUFS");
+       mbuf_freem(m);
+       return ENOBUFS;
+     } else {
+@@ -1049,23 +1045,17 @@
+ #endif  // !SHENG_WIFI_ETHERNET
+ namespace {
+
+-// en0's IPv4 addresses and packet counts, for the log.
++// Detailed counters remain opt-in.
+ void log_traffic() {
+   if (!gIf) return;
+-  char text[64] = "none"; ifaddr_t *list = nullptr;
+-  if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+-    if (list[0]) { struct sockaddr_in a; memset(&a, 0, sizeof a);
+-      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); } }
+-    ifnet_free_address_list(list); }
+   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+   char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx);
+-  log(6, "wifi-net: en0 address %s, packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", text, static_cast<unsigned long long>(stats.packets_in),
++  log(6, "wifi-net: en0 packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", static_cast<unsigned long long>(stats.packets_in),
+       static_cast<unsigned long long>(stats.packets_out), __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED), gRxErrors, gRxLastError);
+   log(6, "wifi-net: tx %s", tx);
+-  log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
+-  log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
+-  log(6, "wifi-net: input stalls %u, kicks %u, cleared after a kick %u, longest %u s", gStall.count, gStall.kicks, gStall.cleared, gStall.longest);
+-  log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u; tx refused %u", gRxNoBuffer, gRxChains, gRxLongest, gTxRefused);
++  log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", sample52(gKindsIn.arp), sample52(gKindsIn.ip4), sample52(gKindsIn.dhcp), sample52(gKindsIn.ip6), sample52(gKindsIn.other));
++  log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", sample52(gKindsOut.arp), sample52(gKindsOut.ip4), sample52(gKindsOut.dhcp), sample52(gKindsOut.ip6), sample52(gKindsOut.other));
++  log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u; tx refused %u", sample52(gRxNoBuffer), gRxChains, gRxLongest, sample52(gTxRefused));
+   log(6, "wifi-net: rx batches %u largest %u", gRxBatches, gRxLargestBatch);
+   log(6, "wifi-net: batch 1:%u 2:%u 4:%u 8:%u 16:%u 32:%u 64:%u", gRxBatchSizes[0], gRxBatchSizes[1], gRxBatchSizes[2], gRxBatchSizes[3],
+       gRxBatchSizes[4], gRxBatchSizes[5], gRxBatchSizes[6]);
+@@ -1078,10 +1068,6 @@
+     log(6, "wifi-net: tcp segments in order %u, ahead of a gap %u, late %u", gTcp.inOrder, gTcp.ahead, gTcp.late);
+     log(6, "wifi-net: tcp gaps closed after <2ms %u <10ms %u <50ms %u <150ms %u more %u", gTcp.closed[0], gTcp.closed[1], gTcp.closed[2],
+         gTcp.closed[3], gTcp.closed[4]);
+-    // Where the interface's input thread stands at this moment (its frames are those of its last switch away from a processor).
+-    char where[240];
+-    if (!boot_kthread_report("dlil_input_en0", where, sizeof where))
+-      for (size_t at = 0, n = strlen(where); at < n; at += 80) log(6, "wifi-net: input at %u: %.80s", static_cast<unsigned>(at / 80), where + at);
+   }
+   nw_buffer_stats buffers{}; nw_wifi_buffer_stats_get(&buffers);
+   log(6, "wifi-net: buffers live %llu peak %llu dma-alloc %llu failed %llu",
+@@ -1096,29 +1082,70 @@
+   log(6, "wifi-net: rx bulk allocations %u pressure retries %u", gRxBulkAllocations, gRxAllocRetries);
+ }
+
+-// The interface's input thread made runnable and then never run while frames kept coming (i468: from 231 s on, a priority 81 thread with no
+-// stack, so the DHCP answers never reached the client and the lease was lost). Checked every second: on a stall where that thread is, and
+-// every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
+-void check_input() {
+-  static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
+-  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+-  const uint32_t submitted = __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED);
+-  const bool moving = stats.packets_in != lastIn, offered = submitted != lastFrames;
+-  lastIn = stats.packets_in; lastFrames = submitted;
+-  if (moving) {
+-    if (stalled) { if (gStall.kicked) gStall.cleared++; log(6, "wifi-net: input moves again after %u s%s", stalled, gStall.kicked ? " and a kick" : ""); }
+-    stalled = 0; gStall.kicked = false; return;
+-  }
+-  if (!offered) { stalled = 0; gStall.kicked = false; return; }
+-  if (++stalled > gStall.longest) gStall.longest = stalled;
+-  if (stalled == 1) gStall.count++;
+-  if (stalled > 3) return;   // reported and kicked twice; the per-ten-seconds line keeps the counts
+-  char where[240];
+-  if (boot_kthread_report("dlil_input_en0", where, sizeof where)) log(6, "wifi-net: input thread not found");
+-  else for (size_t at = 0, n = strlen(where); at < n; at += 90) log(6, "wifi-net: input thread %u: %.90s", static_cast<unsigned>(at / 90), where + at);
+-  if (stalled < 2) return;   // one quiet second can be a slow thread
+-  char cpus[240]; const unsigned sent = boot_cpu_kick(cpus, sizeof cpus); gStall.kicks++; gStall.kicked = true;
+-  for (size_t at = 0, n = strlen(cpus); at < n; at += 90) log(6, "wifi-net: kick %u (%u sent) %u: %.90s", gStall.kicks, sent, static_cast<unsigned>(at / 90), cpus + at);
++// Compare two independently updated counters only inside one association.
++// Inactivity is not a failure. Never reset a quiet station or claim a recovery.
++struct InputProgress {
++  uint64_t lastIn;
++  uint32_t lastFrames, generation, streak, gaps, resumed;
++  bool valid, pending;
++  void observe(bool up, uint32_t epoch, uint32_t offered, uint64_t delivered) {
++    if (!valid || !up || epoch != generation || offered < lastFrames || delivered < lastIn) {
++      streak = 0; pending = false;
++    } else if (delivered != lastIn) {
++      if (pending) ++resumed;
++      pending = false;
++      streak = 0;
++    } else if (offered == lastFrames) {
++      streak = 0;
++    } else if (++streak == 2) {
++      if (!pending) ++gaps;
++      pending = true;
++    }
++    valid = up;
++    generation = epoch;
++    lastFrames = offered;
++    lastIn = delivered;
++  }
++};
++
++// Native little-endian u32s. IORegistry gets a copy, never the live buffer.
++// No per-packet output or new timers. Counters are sampled independently.
++struct RadioHistory {
++  enum : unsigned { rows = 128, fields = 24 };
++  uint32_t version, next, count, width;
++  uint32_t data[rows][fields];
++  void append(const uint32_t (&row)[fields]) {
++    version = 52; width = fields;
++    memcpy(data[next], row, sizeof row);
++    next = (next + 1) % rows;
++    if (count < rows) ++count;
++  }
++};
++static_assert(sizeof(RadioHistory) == 12304, "link52 history ABI");
++RadioHistory gHistory;
++void sample_input(const nw_wifi_status &st, unsigned second, uint32_t epoch) {
++  static InputProgress progress;
++  static uint32_t lastState;
++  struct ifnet_stats_param stats{};
++  if (ifnet_stat(gIf, &stats)) { progress.valid = false; return; }
++  const uint32_t frames = sample52(gRxFrames);
++  if (epoch != __atomic_load_n(&gRadio.generation, __ATOMIC_ACQUIRE)) { progress.valid = false; return; }
++  const bool changed = !gHistory.count || epoch != progress.generation || st.state != lastState;
++  progress.observe(st.state == NW_STA_UP, epoch, frames, stats.packets_in);
++  lastState = st.state;
++  if (!changed && second % 5 && progress.streak != 2) return;
++  const uint32_t row[RadioHistory::fields] = {
++    static_cast<uint32_t>(continuous_ms() / 1000), epoch, st.state, st.freq_mhz,
++    sample52(gRadio.joins), sample52(gRadio.losses), sample52(gRadio.reason), sample52(gRadio.sleeps),
++    sample52(gRadio.wakes), sample52(gRadio.timeouts), opd_wifi_msi_count(), sample52(gRadio.ingress),
++    frames, static_cast<uint32_t>(stats.packets_in), static_cast<uint32_t>(stats.packets_out),
++    sample52(gKindsIn.arp), sample52(gKindsOut.arp), sample52(gRxNoBuffer), sample52(gRadio.refillCalls),
++    sample52(gRadio.freeBefore), sample52(gRadio.posted), sample52(gRadio.shortPosts), progress.gaps, progress.resumed
++  };
++  if (epoch != __atomic_load_n(&gRadio.generation, __ATOMIC_ACQUIRE)) { progress.valid = false; return; }
++  gHistory.append(row);
++  IOService *root = IOService::getServiceRoot();
++  if (root) root->setProperty("OPDWifiHistory", &gHistory, static_cast<unsigned>(sizeof gHistory));
+ }
+
+ // IOKit's busy services: the network configuration waits for IOKit to be quiet before it names interfaces, and the wireless daemon waits
+@@ -1154,11 +1181,13 @@
+ }
+ #endif
+
+-// While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
++// The existing one-second worker is the only history publisher.
+ void trafficLog(void *, wait_result_t) {
+   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
+   for (unsigned second = 1;; ++second) {
+-    IOSleep(1000); nw_wifi_status st; visible_status(st);
++    IOSleep(1000);
++    const uint32_t epoch = __atomic_load_n(&gRadio.generation, __ATOMIC_ACQUIRE);
++    nw_wifi_status st; visible_status(st);
+     age_rx_spares();
+ #if SHENG_WIFI_ETHERNET
+     if (!gIf) { __atomic_store_n(&gIf, sheng_ethernet_ifnet(), __ATOMIC_RELEASE); if (!gIf) continue; }
+@@ -1171,8 +1200,8 @@
+       log(6, "wifi-net: control rx %u tx %u accepted %llu dispatched %llu last %u status %u", control.rx_items, control.tx_items,
+           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
+     }
+-    if (st.state != NW_STA_UP) continue;
+-    check_input(); if (second % 30 == 0) log_traffic();
++    if (gIf) sample_input(st, second, epoch);
++    if (diagnostics && st.state == NW_STA_UP && second % 30 == 0) log_traffic();
+   }
+ }
+
+@@ -1211,13 +1240,22 @@
+
+ }  // namespace
+
++// Called by the single board radio as descriptors return to RXDMA. The free
++// count is the last observation before refill, not a live hardware probe.
++extern "C" void opd_wifi_refill(uint32_t freeBefore, uint32_t posted, uint32_t missing) {
++  __atomic_store_n(&gRadio.freeBefore, freeBefore, __ATOMIC_RELAXED);
++  __atomic_store_n(&gRadio.posted, posted, __ATOMIC_RELAXED);
++  if (missing) __atomic_fetch_add(&gRadio.shortPosts, missing, __ATOMIC_RELAXED);
++  bump52(gRadio.refillCalls);
++}
++
+ // Rows for the board log (none before the network side started): what the receive path handed to the stack, the sizes of its
+ // batches and, with log-wifi=1, where its time on the WiFi thread went and in which order TCP segments arrived (note_order).
+ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
+   unsigned n = 0;
+   if (!gGrp) return 0;
+-  if (n < max) snprintf(rows[n++], 120, "frames %u refused %u/%d nobuf %u batches %u refills %u retries %u chained %u tx-refused %u", gRxFrames, gRxErrors,
+-                        gRxLastError, gRxNoBuffer, gRxBatches, gRxBulkAllocations, gRxAllocRetries, gRxChains, gTxRefused);
++  if (n < max) snprintf(rows[n++], 120, "frames %u refused %u/%d nobuf %u batches %u refills %u retries %u chained %u tx-refused %u", sample52(gRxFrames), gRxErrors,
++                        gRxLastError, sample52(gRxNoBuffer), gRxBatches, gRxBulkAllocations, gRxAllocRetries, gRxChains, sample52(gTxRefused));
+   if (n < max) snprintf(rows[n++], 120, "batch 1:%u 2:%u 4:%u 8:%u 16:%u 32:%u 64:%u", gRxBatchSizes[0], gRxBatchSizes[1], gRxBatchSizes[2],
+                         gRxBatchSizes[3], gRxBatchSizes[4], gRxBatchSizes[5], gRxBatchSizes[6]);
+   if (!gRxProfile) return n;
+@@ -1310,6 +1348,8 @@
+     uint32_t cycle = 1;
+     PE_parse_boot_argn("wifi-sleep-radio", &cycle, sizeof cycle);
+     if (!cycle || !gPower || gSleepRadioOff) return;
++    bump52(gRadio.sleeps);
++    radioBoundary();
+     gSleepRadioOff = true;
+     if (gCachedScan) thread_call_cancel(gCachedScan);
+     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+@@ -1321,6 +1361,7 @@
+       nw_wifi_status_get(&st);
+       if (st.state == NW_STA_OFF) break;
+       if (waited == 2000) {
++        bump52(gRadio.timeouts);
+         log(4, "wifi-net: radio close timeout");
+         break;
+       }
+@@ -1333,6 +1374,8 @@
+   if (iceland_wifi_runtime_wake) iceland_wifi_runtime_wake();
+   if (!gSleepRadioOff) return;
+   gSleepRadioOff = false;
++  bump52(gRadio.wakes);
++  radioBoundary();
+   if (!gPower) return;
+   nw_wifi_power(1);
+   gLinkSuppressed = false;
+--- a/package/wifi/IcelandWifiRuntime.cpp
++++ b/package/wifi/IcelandWifiRuntime.cpp
+@@ -436,7 +436,7 @@
+     if (gMsiAttached) nw_wifi_irq_pending(0xffffu);
+     iceland_power_log("iceland-wifi: Phase 2 nw_wifi_start rc=%d msiRc=%d(spi=%u) stage=%u lastErr=%d msi=%u\n",
+                       startRc, msiRc, kMsiSpi, nw_wifi_stats.stage, nw_wifi_stats.last_err,
+-                      static_cast<unsigned>(gMsiCount));
++                      static_cast<unsigned>(__atomic_load_n(&gMsiCount, __ATOMIC_RELAXED)));
+     if (startRc != 0) {
+         __atomic_store_n(&native_wifi_stats[0], 0xffffffffu, __ATOMIC_RELEASE);
+         thread_terminate(current_thread());
+@@ -459,7 +459,7 @@
+             struct nw_wifi_status st = {};
+             nw_wifi_status_get(&st);
+             iceland_power_log("iceland-wifi: MISSION MODE UP stage=%u msi=%u mode=%u -> nw_wifi_power(1)\n",
+-                              nw_wifi_stats.stage, static_cast<unsigned>(gMsiCount), mode);
++                              nw_wifi_stats.stage, static_cast<unsigned>(__atomic_load_n(&gMsiCount, __ATOMIC_RELAXED)), mode);
+             nw_wifi_power(1);
+             if (mode >= 3u) {
+                 iceland_power_log("iceland-wifi: Phase 3 attaching en0 data plane (IcelandWifiNet)\n");
+@@ -499,7 +499,7 @@
+             // Privacy: report AP counts by band ONLY — never log SSID, BSSID/MAC, or keys.
+             iceland_power_log("iceland-wifi: Phase 2 PASS scan_done scans=%u bss_total=%d (2.4GHz=%u, 5GHz=%u, other=%u) seen=%u msi=%u\n",
+                               nw_wifi_stats.scans, total, n24, n5, nOther,
+-                              nw_wifi_stats.bss_seen, static_cast<unsigned>(gMsiCount));
++                              nw_wifi_stats.bss_seen, static_cast<unsigned>(__atomic_load_n(&gMsiCount, __ATOMIC_RELAXED)));
+             if (opd2513_ufs_heartbeat_flush) opd2513_ufs_heartbeat_flush("wifi-phase2-pass");
+         }
+
+@@ -514,7 +514,7 @@
+                               static_cast<unsigned long long>(now / 1000ULL),
+                               nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_bss_count(),
+                               st.state, st.result, st.freq_mhz, static_cast<int>(st.signal_dbm),
+-                              nw_wifi_stats.frames, nw_wifi_stats.last_err, static_cast<unsigned>(gMsiCount),
++                              nw_wifi_stats.frames, nw_wifi_stats.last_err, static_cast<unsigned>(__atomic_load_n(&gMsiCount, __ATOMIC_RELAXED)),
+                               static_cast<unsigned long long>(cs.active_session));
+             if (st.state == NW_STA_UP && now >= nextLinkLogMs) {
+                 nextLinkLogMs = now + 30000ULL;
+@@ -581,14 +581,8 @@
+     sheng_wifi_wake();
+ }
+
+-extern "C" int boot_kthread_report(const char *, char *out, unsigned size) {
+-    if (out && size) out[0] = '\0';
+-    return 0;
+-}
+-
+-extern "C" unsigned boot_cpu_kick(char *out, unsigned size) {
+-    if (out && size) out[0] = '\0';
+-    return 0;
++extern "C" uint32_t opd_wifi_msi_count(void) {
++    return __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED);
+ }
+
+ extern "C" int iceland_peach_cold_reset_retrain(void) {
+--- a/package/wifi/IcelandWifiPcie.inc
++++ b/package/wifi/IcelandWifiPcie.inc
+@@ -368,7 +368,7 @@
+     if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+     const uint32_t st = rd32(gHw.dmCore.va, kMsiStatus0);
+     if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
+-    gMsiCount = gMsiCount + 1u;
++    __atomic_fetch_add(&gMsiCount, 1u, __ATOMIC_RELAXED);
+     gMsiBits = gMsiBits | st;
+     __atomic_fetch_or(&gMsiPending, st, __ATOMIC_RELEASE);
+     static uint32_t empty = 0u;

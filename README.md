@@ -18,6 +18,16 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## V52 verification
+
+Start with the same RAM-only boot and thermal limits as V51. The macOS build exports `desktop52.tar.gz` alongside the firmware-free native kernel. On-device results are pending.
+
+- On WCN7860, apply a station's 2.4 or 5 GHz limit to its current virtual interface. Honor both channel ceilings. A failed request falls back to radio-wide limits. Reconcile the fallback with any other active interfaces on a later success. The reference is [Baldur's station power patch](https://github.com/juniorWee/y700-gen5-macos/blob/074ea448abd018ac999568c4c433a34c246ae306/src/UniXNU-baldur/package/BaldurWifi/ath12k/0012-ath12k-station-txpower-per-vdev.patch). The existing 6 GHz path and SBS configuration are unchanged.
+- Flush standalone receives at the end of the call. Preserve list batching, the interface-specific DLIL counters and the user's radio setting. No reset timer runs on idle links.
+- Run `bash /Library/OPD2513/link52.sh` after reconnecting. The existing traffic worker publishes the latest 128 snapshots in RAM, about 10 minutes without transitions. Reboot discards them. The history contains counters and frequency only. `free_before` is the free space at the last RXDMA refill attempt. `posted` is that batch's posted count and `short_total` accumulates missing descriptors. MSI includes empty interrupts. Counters are sampled independently and may wrap. A gap requires two successive samples with new submissions but no DLIL advance in one association. Resumed delivery has no assumed cause.
+- Compare screen-on idle, locked but awake, display sleep and system sleep separately. Look for association changes, first inbound frames, ARP, refill progress and DLIL progress. The history does not by itself prove that a silent link is broken.
+- The immutable UFS window avoids speculative reads already covered by its peer. Demand reads, DMA geometry and writes are unchanged. The desktop keyboard checks whether a physical HID input exposes alphabetic keys, following [the Erhai pen report](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5a77dded7b4e46f513cb38a2421d0766660eded7).
+
 ## V45 integration
 
 The existing Wi-Fi station worker reports the authorized link's signal quality to XNU, including disconnect and late interface attachment. This follows [Erhai's Wi-Fi policy](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h#L130-L142). This change addresses network availability for push services. Apple Account provisioning remains unverified.

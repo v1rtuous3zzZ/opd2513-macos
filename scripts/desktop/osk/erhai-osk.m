@@ -33,7 +33,9 @@
 #define SM8750_KEYBOARD_SERVICE "ErhaiKeyboard"
 
 _Static_assert(ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
-                   ERHAI_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard,
+                   ERHAI_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard &&
+                   ERHAI_OSK_HID_PAGE_KEYBOARD == kHIDPage_KeyboardOrKeypad &&
+                   ERHAI_OSK_HID_USAGE_A == kHIDUsage_KeyboardA,
                "OskPolicy.h HID keyboard usage constants must match IOHIDUsageTables.h");
 
 #define APP_ID "org.erhai.osk"
@@ -241,12 +243,22 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
+    bool typesLetters = false;
+    if (!builtIn && info->primaryUsagePage == kHIDPage_GenericDesktop && info->primaryUsage == kHIDUsage_GD_Keyboard) {
+        CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);
+        if (descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID()) {
+            CFDataRef data = (CFDataRef)descriptor;
+            typesLetters = erhai_osk_types_letters(CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+        }
+        if (descriptor) CFRelease(descriptor);
+    }
     *isExternal = erhai_osk_is_external_keyboard(builtIn,
                                                  info->vendorId,
                                                  info->productId,
                                                  info->transport,
                                                  info->primaryUsagePage,
-                                                 info->primaryUsage);
+                                                 info->primaryUsage,
+                                                 typesLetters);
 }
 
 // The one of this login session.

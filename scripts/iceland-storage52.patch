@@ -1,0 +1,17 @@
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -280,6 +280,14 @@
+                         const uint64_t left = whole - relative;
+                         const uint32_t limit = left < kMaxChunkSectors ? uint32_t(left) : kMaxChunkSectors;
+                         if (limit > fetch) fetch = limit;
++                        // Trim only a speculative suffix fully covered by the
++                        // other immutable window. Keep demand in one transfer
++                        // and preserve lookahead beyond short cached islands.
++                        if (fetch > secs && previous_.contains(startLba + fetch - 1, 1)) {
++                            const uint64_t demandEnd = startLba + secs;
++                            fetch = previous_.lba <= demandEnd ? secs :
++                                static_cast<uint32_t>(previous_.lba - startLba);
++                        }
+                     }
+                     current_.count = 0;
+                 }
