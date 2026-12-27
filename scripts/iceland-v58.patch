@@ -1,0 +1,48 @@
+--- a/package/touch/IcelandTouchProbe.cpp
++++ b/package/touch/IcelandTouchProbe.cpp
+@@ -372,10 +372,11 @@
+         int idRc = nvt_identify_nt36536(&s->chip);
+         int dlRc = (idRc == 0) ? nvt_download_firmware_nt36536(&s->chip, &fw) : idRc;
+         int fiRc = (dlRc == 0) ? nvt_get_fw_info_nt36536(&s->chip, &wi) : dlRc;
+-        if (fiRc == 0 && wi.pid != 0u && wi.pid != 0xffffu) info = wi;
++        const bool verified = fiRc == 0 && wi.pid != 0u && wi.pid != 0xffffu;
++        if (verified) info = wi;
+         iceland_power_log("iceland-touch: %s FW reload pre=(rc=%d pid=0x%04x ver=0x%02x) id=%d dl=%d info=%d PID=0x%04x ver=0x%02x\n",
+                           why, preRc, pre.pid, pre.fw_ver, idRc, dlRc, fiRc, wi.pid, wi.fw_ver);
+-        return dlRc == 0;
++        return verified;
+     };
+ 
+     uint8_t raw[NVT_COORD_BUF_LEN];
+@@ -408,7 +409,13 @@
+             // Finish any in-flight recovery, but do not start another while asleep.
+             for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+                 if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) break;
+-                IOSleep(attempt == 0u ? 80 : 150);
++                // A new suspend should not wait out a stale retry delay.
++                unsigned remaining = attempt == 0u ? 80u : 150u;
++                while (remaining && !__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) {
++                    const unsigned slice = remaining > 20u ? 20u : remaining;
++                    IOSleep(slice);
++                    remaining -= slice;
++                }
+                 if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE)) break;
+                 if (recoverTouch("wake", true)) break;
+             }
+--- a/package/wifi/IcelandWifiNet.cpp
++++ b/package/wifi/IcelandWifiNet.cpp
+@@ -1353,6 +1353,14 @@
+ 
+ // Preserve airportd's requested power state while the worker closes the old vdev.
+ extern "C" void iceland_wifi_net_sleep(bool asleep) {
++  // A cancelled or duplicate wake must not reset a running scan or
++  // acknowledge MSI again. Pair once even if radio cycling is disabled.
++  static uint32_t resumePending = 0;
++  if (asleep) {
++    __atomic_store_n(&resumePending, 1u, __ATOMIC_RELEASE);
++  } else if (!__atomic_exchange_n(&resumePending, 0u, __ATOMIC_ACQ_REL)) {
++    return;
++  }
+   if (asleep) {
+     uint32_t cycle = 1;
+     PE_parse_boot_argn("wifi-sleep-radio", &cycle, sizeof cycle);

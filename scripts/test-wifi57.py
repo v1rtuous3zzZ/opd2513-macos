@@ -64,7 +64,8 @@ void disconnect_user() { gLinkSuppressed = true; nw_wifi_disconnect(); }
 void log(int, const char*, ...) {}
 void thread_call_cancel(unsigned) {}
 void PE_parse_boot_argn(const char*, uint32_t*, size_t) {}
-void refresh() {}
+unsigned refreshes = 0;
+void refresh() { ++refreshes; }
 void (*iceland_wifi_runtime_wake)() = refresh;
 void IOSleep(unsigned ms) {
     assert(ms == 10 && !boundary_lock && radio.pending && !radio.enabled);
@@ -125,6 +126,10 @@ int main(int argc, char **) {
     expectOnRequest();
     gWifiInReset = 0;
 
+    // A cancelled sleep can deliver HasPoweredOn without WillSleep.
+    gAir = 123;
+    iceland_wifi_net_sleep(false);
+    assert(!refreshes && gAir == 123);
     for (int pass = 0; pass < 3; ++pass) {
         elapsed = 0;
         status.state = NW_STA_UP;
@@ -134,7 +139,9 @@ int main(int argc, char **) {
         assert(!setPower(1) && !setPower(1) && radio.revision == rev);
         iceland_wifi_net_sleep(false);
         assert(!gSleepRadioOff && gPower && radio.enabled && radio.pending && !gLinkSuppressed);
+        gAir = 42;
         iceland_wifi_net_sleep(false);
+        assert(refreshes == unsigned(pass + 1) && gAir == 42);
         assert(!setPower(1) && radio.revision == rev + 1);
         worker();
     }

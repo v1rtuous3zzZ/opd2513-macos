@@ -47,6 +47,13 @@ int main(){
     { Probe p; p.hold(Power); p.keys.woke(); p.hold(Power|Up); p.hold(Up); p.check({}); }
     { Probe p; p.hold(Down,500); p.keys.woke(); p.hold(0); p.hold(Down); p.hold(Down|Up); p.check({Down,0,Accessibility}); }
     { Probe p; p.keys.woke(); p.hold(0); p.hold(Power); p.hold(Power|Up); p.check({Lock}); }
+    for (unsigned gap : {10u, 20u, 30u}) {
+        Probe p; p.keys.woke(); p.hold(Power); p.hold(0, gap);
+        p.hold(Power, 100); p.hold(0); p.hold(Power); p.check({Display});
+        Probe q; q.keys.woke(); q.hold(0, gap); q.hold(Power); q.hold(Power|Up);
+        q.hold(0); q.hold(Power); q.hold(Power|Up); q.check({Lock});
+    }
+    { Probe p; p.keys.woke(); p.hold(0,30); p.keys.woke(); p.hold(0,20); p.hold(Power); p.check({}); }
     assert(accessibilityMenu.id==1 && accessibilityMenu.modifiers==12 && accessibilityMenu.keys[0]==62);
     assert(lockScreen.id==1 && lockScreen.modifiers==9 && lockScreen.keys[0]==20);
     assert(releaseShortcut.id==1 && !releaseShortcut.modifiers && !releaseShortcut.reserved);
@@ -54,5 +61,5 @@ int main(){
         assert(!releaseShortcut.keys[i]);
         if (i) assert(!accessibilityMenu.keys[i] && !lockScreen.keys[i]);
     }
-    std::puts("27 input sequences and accessibility, lock and release reports passed");
+    std::puts("Input sequences including wake bounce and accessibility, lock and release reports passed");
 }

@@ -18,6 +18,14 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## V58 resume candidate
+
+- Filter the wake key until all buttons have been up for a full debounce interval. Keep short power for display and power then volume up for lock.
+- Require a good NT36536 info read with a valid product ID after firmware download. Check for a second suspend at most every 20 ms during the 80/150 ms settling delays. Keep the three-attempt limit.
+- Pair each Wi-Fi resume with a sleep notification before clearing scan history and refreshing MSI. Ignore stray or repeated resume messages and preserve user radio state.
+
+Host tests simulate these transitions. This build does not enable cover sensors, change login policy, or select deeper power states. Hardware validation is pending.
+
 ## V57 sleep and resume
 
 This candidate uses the [OPD2513 device sources at ed9dc17](https://github.com/UniXNU/UniXNU-iceland/tree/ed9dc17c91cfc994d755c8bc76c2de70aed3c20d) and the V53 RAM layout. The native job builds the keyboard, button agent and kernel from one checkout. The desktop archive retains the filename `desktop53.tar.gz` for local packaging.

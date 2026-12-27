@@ -24,11 +24,11 @@ constexpr ShortcutReport releaseShortcut = {1, 0, 0, {}};
 class Buttons {
     uint32_t candidate = 0, stable = 0, first = 0, sent = 0;
     uint64_t changed = 0, began = 0;
-    bool consumed = false, wakePress = false;
+    bool consumed = false, wakePress = false, releasingWake = false;
 
 public:
     bool active() const { return candidate || stable || wakePress; }
-    void woke() { wakePress = true; }
+    void woke() { wakePress = true; releasingWake = false; }
 
     template<class Send>
     void sample(uint32_t raw, uint64_t now, Send send) {
@@ -38,7 +38,16 @@ public:
             if (sent) send(0);
             candidate = stable = first = sent = 0;
             consumed = false;
-            wakePress = raw != 0;
+            // A single open sample can be contact bounce, including the
+            // first sample after the IRQ. Require a stable all-up interval.
+            if (raw) {
+                releasingWake = false;
+            } else if (!releasingWake) {
+                releasingWake = true;
+                changed = now;
+            } else if (now - changed >= DebounceMs) {
+                wakePress = releasingWake = false;
+            }
             return;
         }
         if (candidate != raw) {

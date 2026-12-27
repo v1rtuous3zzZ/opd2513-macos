@@ -9,12 +9,20 @@ import tempfile
 source = (Path(sys.argv[1]) / 'package/touch/IcelandTouchProbe.cpp').read_text()
 start = source.index('    for (;;) {', source.index('__atomic_store_n(&gTouchWorkerReady, 1u'))
 end = source.index('        uint32_t irqLevel =', start)
+verify = source[source.index('        const bool verified =', source.index('int fiRc =')):source.index('        iceland_power_log("iceland-touch: %s FW reload')]
 code = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <vector>
+
+bool accept(int fiRc, unsigned pid) {
+    struct Id { unsigned pid; } wi{pid}, info{17};
+""" + verify + r"""
+    assert(info.pid == (verified ? pid : 17u));
+    return verified;
+}
 
 // Simulated milliseconds count only time outside the paused state.
 void replay(unsigned successOn, unsigned sleepAtMs, unsigned sleepOnAttempt,
@@ -30,6 +38,7 @@ void replay(unsigned successOn, unsigned sleepAtMs, unsigned sleepOnAttempt,
             return;
         }
         assert(!gTouchAsleep);
+        assert(ms > 0 && ms <= 20);
         elapsed += ms;
         if (elapsed == sleepAtMs) gTouchAsleep = 1;
     };
@@ -54,6 +63,9 @@ void replay(unsigned successOn, unsigned sleepAtMs, unsigned sleepOnAttempt,
 }
 
 int main() {
+    assert(accept(0, 0x3653) && !accept(1, 0x3653) && !accept(0, 0) && !accept(0, 0xffff));
+    replay(1, 20, 0, {100});
+    replay(2, 120, 0, {80, 200});
     replay(1, 0, 0, {80});
     replay(2, 0, 0, {80, 230});
     replay(3, 0, 0, {80, 230, 380});
