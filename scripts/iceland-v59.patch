@@ -1,0 +1,169 @@
+--- a/package/IcelandUfs.cpp
++++ b/package/IcelandUfs.cpp
+@@ -256,9 +256,13 @@
+                     take = secs * kUfsSectorBytes - skip;
+                 }
+             }
++            // A parallel reader may share either immutable buffer under
++            // the controller lock. The outer unlocked copy pins copySlot_.
++            const bool nested = !overlap && copySlot_ && !spec_.writable;
++            const bool primaryHit = nested && current_.contains(startLba, secs);
++            const bool secondaryHit = nested && previous_.contains(startLba, secs);
+             if (!overlap) {
+-                // A nested read owns bounce_ until its locked copy finishes.
+-                previous_.count = 0;
++                if (!primaryHit && !secondaryHit) previous_.count = 0;
+             } else if (!current_.contains(startLba, secs) &&
+                        (previous_.contains(startLba, secs) || !current_.adjacent(startLba))) {
+                 // Promote a hit or replace the older stream. Never swap while
+@@ -267,8 +271,10 @@
+                 const Span old = current_; current_ = previous_; previous_ = old;
+             }
+             uint8_t *data = overlap ? copySlot_ : bounce_;
+-            if (overlap && current_.contains(startLba, secs)) {
+-                data += (startLba - current_.lba) * kUfsSectorBytes;
++            if (primaryHit || (overlap && current_.contains(startLba, secs))) {
++                data = copySlot_ + (startLba - current_.lba) * kUfsSectorBytes;
++            } else if (secondaryHit) {
++                data = bounce_ + (startLba - previous_.lba) * kUfsSectorBytes;
+             } else {
+                 uint32_t fetch = secs;
+                 if (overlap) {
+@@ -289,6 +295,12 @@
+                                 static_cast<uint32_t>(previous_.lba - startLba);
+                         }
+                     }
++                    // Reuse a demanded suffix too, but only if no lookahead
++                    // extends past that window. The two buffers are distinct
++                    // and remain locked until the full result is assembled.
++                    if (fetch == secs && previous_.lba > startLba &&
++                        previous_.contains(startLba + secs - 1u, 1u))
++                        fetch = static_cast<uint32_t>(previous_.lba - startLba);
+                     current_.count = 0;
+                 }
+                 int rc = opd_ufs_unixnu_read(startLba, fetch, data);
+@@ -303,7 +315,16 @@
+                     break;
+                 }
+                 if (overlap) {
++                    if (fetch < secs) {
++                        memcpy(data + fetch * kUfsSectorBytes, bounce_,
++                               (secs - fetch) * kUfsSectorBytes);
++                        fetch = secs;
++                    }
+                     current_ = {startLba, fetch};
++                } else if (nested) {
++                    // Publish only a completed read. Failed DMA may have
++                    // overwritten part of the old secondary buffer.
++                    previous_ = {startLba, fetch};
+                 }
+             }
+             // The hardware transaction is complete. Other windows, the APFS
+--- a/package/power/IcelandCpuFreqProbe.cpp
++++ b/package/power/IcelandCpuFreqProbe.cpp
+@@ -61,6 +61,13 @@
+ volatile uint32_t gCpuLiveUtilPct[2]  = { 0u, 0u };
+ volatile int32_t  gCpuLiveTempDeci[2] = { -1000, -1000 };
+ volatile uint32_t gCpuTempChecks      = 0u;
++
++// The address remains the wait channel. Its value counts notifications
++// arriving while the worker is sampling or has not yet queued its wait.
++static inline void notifyCpuPolicy() {
++    __atomic_add_fetch(&gBoostWait, 1u, __ATOMIC_RELEASE);
++    thread_wakeup(event_t(&gBoostWait));
++}
+ 
+ uint64_t nowNs() {
+     uint64_t ns = 0;
+@@ -448,6 +455,7 @@
+             return anyValid;
+         };
+ 
++        uint32_t handled = 0;
+         uint64_t lastTsensNs = 0;
+         uint64_t lastThermalUpNs = 0;
+         uint64_t lastLogNs = 0;
+@@ -476,7 +484,10 @@
+                     uint64_t sleepDl = 0;
+                     clock_interval_to_deadline(200, NSEC_PER_MSEC, &sleepDl);
+                     (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, sleepDl);
+-                    thread_block(THREAD_CONTINUE_NULL);
++                    if (!__atomic_load_n(&gCpuSleepLocked, __ATOMIC_ACQUIRE))
++                        clear_wait(current_thread(), THREAD_AWAKENED);
++                    else
++                        thread_block(THREAD_CONTINUE_NULL);
+                 }
+                 __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
+                 lastTsensNs = 0;
+@@ -497,8 +508,16 @@
+                 uint64_t deadline = 0;
+                 clock_interval_to_deadline(atIdle ? 150 : 25, NSEC_PER_MSEC, &deadline);
+                 (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, deadline);
+-                thread_block(THREAD_CONTINUE_NULL);
+-            }
++                // Register first, then recheck. An already delivered input,
++                // read or GPU event must not wait for the polling deadline.
++                if (__atomic_load_n(&gBoostWait, __ATOMIC_ACQUIRE) != handled ||
++                    __atomic_load_n(&gCpuSleepLocked, __ATOMIC_ACQUIRE))
++                    clear_wait(current_thread(), THREAD_AWAKENED);
++                else
++                    thread_block(THREAD_CONTINUE_NULL);
++            }
++            if (__atomic_load_n(&gCpuSleepLocked, __ATOMIC_ACQUIRE)) continue;
++            handled = __atomic_load_n(&gBoostWait, __ATOMIC_ACQUIRE);
+             const uint64_t tNs = nowNs();
+             const bool bootBoost  = (tNs < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE));
+             const bool inputBoost = (tNs < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE));
+@@ -722,7 +741,7 @@
+         __atomic_store_n(&gWakeFreshSample, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gCpuSleepLocked, 1u, __ATOMIC_RELEASE);
+-        thread_wakeup(event_t(&gBoostWait));
++        notifyCpuPolicy();
+         for (unsigned w = 0u; w < 60u && __atomic_load_n(&gCpuSleepParked, __ATOMIC_ACQUIRE) == 0u; w += 2u) {
+             IOSleep(2);
+         }
+@@ -741,7 +760,7 @@
+         __atomic_store_n(&gWakeFreshSample, 1u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gCpuSleepLocked, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
+-        thread_wakeup(event_t(&gBoostWait));
++        notifyCpuPolicy();
+     }
+ }
+ 
+@@ -758,7 +777,7 @@
+     if (old > now + 20000000ULL) return;
+     if (__atomic_compare_exchange_n(&gReadUntilNs, &old, now + 50000000ULL, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED) && now >= old)
+-        thread_wakeup(event_t(&gBoostWait));
++        notifyCpuPolicy();
+ }
+ 
+ extern "C" void iceland_input_boost(uint32_t ms) {
+@@ -768,7 +787,7 @@
+     if (until > prev) {
+         __atomic_store_n(&gInputBoostUntilNs, until, __ATOMIC_RELEASE);
+         if (nowNs() >= prev) {
+-            thread_wakeup(event_t(&gBoostWait));
++            notifyCpuPolicy();
+         }
+     }
+     if (&iceland_gpu_input_boost) {
+@@ -783,14 +802,14 @@
+         uint64_t prev = __atomic_load_n(&gGpuHeavyUntilNs, __ATOMIC_RELAXED);
+         if (until > prev) {
+             __atomic_store_n(&gGpuHeavyUntilNs, until, __ATOMIC_RELEASE);
+-            if (nowNs() >= prev) thread_wakeup(event_t(&gBoostWait));
++            if (nowNs() >= prev) notifyCpuPolicy();
+         }
+     } else if (busyPct >= 25u) {
+         const uint64_t until = nowNs() + 180000000ULL;
+         uint64_t prev = __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_RELAXED);
+         if (until > prev) {
+             __atomic_store_n(&gGpuLightUntilNs, until, __ATOMIC_RELEASE);
+-            if (nowNs() >= prev) thread_wakeup(event_t(&gBoostWait));
++            if (nowNs() >= prev) notifyCpuPolicy();
+         }
+     }
+ }

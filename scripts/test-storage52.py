@@ -51,7 +51,8 @@ int main(){
     assert(reads==1 && transferred==7);
     prime(28);
     request(5*8+1,10*8-1); // demand extends into previous window
-    assert(reads==1 && transferred==10);
+    fprintf(stderr,"UFS cached demand suffix: %d transactions, %u sectors\n",reads,transferred);
+    assert(reads==1 && transferred==7);
     prime(20); // previous ends one sector short of proposed fetch
     request(5*8,8);
     assert(reads==1 && transferred==28);
@@ -60,6 +61,44 @@ int main(){
     request(5*8,8);
     assert(reads==2 && transferred==8 && w.current_.count==1);
     failAbove=28;
+    // Cover both slots during an in-progress unlocked copy. A nested
+    // miss may replace the spare, but must never overwrite the primary.
+    w.current_={}; w.previous_={};
+    request(40*8,8*8); request(70*8,8*8);
+    reads=0; transferred=0;
+    IOMemoryDescriptor outer(4096);
+    IOStorageCompletion completion;
+    outer.onCopy=[&](){
+        assert(!locked && w.copying_);
+        std::thread nested([&](){
+            auto inner=[&](unsigned b, bool fail=false){
+                IOStorageCompletion c; IOMemoryDescriptor buf(1536);
+                buf.onCopy=[](){assert(locked);};
+                assert(w.doAsyncReadWrite(&buf,b,3,nullptr,&c)==0);
+                if(fail) {assert(c.status==kIOReturnIOError && !c.bytes);return;}
+                assert(!c.status && c.bytes==1536 && w.copying_);
+                assert(!memcmp(buf.b.data(),disk.data()+w.spec_.offset_bytes+b*512,1536));
+            };
+            for (unsigned i=0;i<8;i++) {inner(70*8+i);inner(40*8+i);}
+            fprintf(stderr,"UFS nested hits: %d transactions, %u sectors\n",reads,transferred);
+            assert(reads==0 && transferred==0);
+            inner(90*8);inner(90*8+2);assert(reads==1);
+            failRead=true;inner(101*8,true);failRead=false;
+            assert(w.previous_.count==0 && reads==2);
+            inner(90*8);assert(reads==3);
+        });
+        nested.join();
+    };
+    assert(!w.doAsyncReadWrite(&outer,70*8,8,nullptr,&completion));
+    assert(!completion.status && completion.bytes==4096 && !w.copying_ && !locked);
+    assert(!memcmp(outer.b.data(),disk.data()+w.spec_.offset_bytes+70*4096,4096));
+    // Failed DMA cannot publish a partially assembled range.
+    prime(28);failRead=true;
+    IOMemoryDescriptor bad(10*4096); IOStorageCompletion fault;
+    assert(!w.doAsyncReadWrite(&bad,5*8,80,nullptr,&fault));
+    assert(fault.status==kIOReturnIOError && !fault.bytes && !w.current_.count);
+    failRead=false;
+    request(5*8,80);
     unsigned seed=52;
     for(unsigned i=0;i<3000;++i){
         seed=1664525u*seed+1013904223u;

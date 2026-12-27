@@ -235,8 +235,61 @@ int wakes=0;
 uint64_t nowNs(){return now;}
 using event_t=volatile uint32_t*;
 void thread_wakeup(event_t){++wakes;}
-''' + span(cpu, 'extern "C" void iceland_ufs_read_activity(void) {', 'extern "C" void iceland_input_boost') + span(
+''' + span(cpu, 'static inline void notifyCpuPolicy()', 'uint64_t nowNs()') + span(cpu, 'extern "C" void iceland_ufs_read_activity(void) {', 'extern "C" void iceland_input_boost') + span(
     ufs,'IOReturn IcelandUfsWindow::doAsyncReadWrite(', 'extern "C" IOService *iceland_create_ufs_window') + r'''
+
+namespace waitTest {
+uint32_t handled=0;
+bool queued=false, simulatedWake=false;
+unsigned blocked=0, deadlines=0, cleared=0, requested=0, samples=0;
+enum {THREAD_UNINT, THREAD_AWAKENED, THREAD_CONTINUE_NULL, NSEC_PER_MSEC=1000000};
+int current_thread(){return 7;}
+void clock_interval_to_deadline(unsigned ms, int, uint64_t *to){*to=ms;requested=ms;}
+int assert_wait_deadline(event_t e,int how,uint64_t ms){
+    assert(!queued && e==&gBoostWait && how==THREAD_UNINT && ms==requested);
+    queued=true;
+    if(simulatedWake){notifyCpuPolicy();queued=false;}
+    return 0;
+}
+void clear_wait(int t,int reason){
+    assert(t==7 && reason==THREAD_AWAKENED);
+    queued=false;++cleared;
+}
+void thread_block(int){++blocked;if(queued)++deadlines;queued=false;}
+void active(bool wakeFresh,bool atIdle){
+    do {
+''' + span(cpu,'            if (!wakeFresh) {','            const uint64_t tNs = nowNs();') + r'''
+        ++samples;
+    } while(false);
+    assert(!queued);
+}
+void park(){
+''' + span(cpu,'                    uint64_t sleepDl = 0;', '                }\n                __atomic_store_n(&gCpuSleepParked') + r'''
+    assert(!queued);
+}
+void run(){
+    gCpuSleepLocked=0;
+    handled=gBoostWait;
+    active(false,true);
+    assert(requested==150 && blocked==1 && deadlines==1);
+    notifyCpuPolicy();notifyCpuPolicy();active(false,true);
+    assert(cleared==1 && blocked==1 && handled==gBoostWait);
+    active(false,false);
+    assert(requested==25 && blocked==2 && deadlines==2);
+    simulatedWake=true; active(false,true); simulatedWake=false;
+    assert(cleared==2 && blocked==2);
+    gBoostWait=handled=0xffffffffu;
+    notifyCpuPolicy();active(false,false);
+    assert(!handled && cleared==3 && deadlines==2);
+    unsigned prior=samples;
+    gCpuSleepLocked=1;active(false,true);
+    assert(samples==prior && cleared==4);
+    park();assert(requested==200 && deadlines==3);
+    gCpuSleepLocked=0;park();assert(cleared==5 && deadlines==3);
+    active(true,false);assert(samples==prior+1 && blocked==3);
+    puts("PASS: CPU pre-wait notification, coalescing, wrap, timeout, sleep and resume");
+}
+}
 struct Picker {
     static constexpr unsigned kDirectSlots=4;
     struct Slot { bool surface; unsigned used; } directSlots[4];
@@ -873,7 +926,7 @@ void run(){
 }
 int main(){
     kernelTest::run();
-    checkSlots();checkStorage();checkHint();checkPower();checkServices();suspendTest::run();radioTest::run();identityTest::run();
+    checkSlots();checkStorage();checkHint();waitTest::run();checkPower();checkServices();suspendTest::run();radioTest::run();identityTest::run();
     puts("PASS: 256 direct slot states, concurrent immutable reads, I/O errors and write bounds, input tail and sleep");
 }
 '''

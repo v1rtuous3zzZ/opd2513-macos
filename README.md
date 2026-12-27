@@ -18,6 +18,12 @@ The public job uses [ci-no-firmware.patch](patches/ci-no-firmware.patch) to rese
 
 For a local device build, use a fresh workspace, omit the CI-only patch, and provide your own matching GPU files in `ws/inputs/gpu-fw/` and touch firmware in `ws/inputs/touch-fw/`. The default recipes check the GPU files against the version-specific digests. Use the original kernelcache corresponding to the OS profile for the prelink step. Keep firmware, operating system images, keys and device-specific files outside the source tree.
 
+## V59 performance candidate
+
+Use the existing CPU policy wait channel as an event counter. Recheck after wait registration so a touch, GPU or read event delivered during the preceding sample is not delayed until the next timeout. Preserve the clock cap, thermal rules, idle periods and low-power mode.
+
+On immutable UFS windows, reuse cached suffixes and let a concurrent reader consume either pinned or spare data while locked. Publish spare data only after a successful read. No extra cache allocation, writable-volume caching or change to physical memory ownership. Host transaction counts do not predict application launch times.
+
 ## V58 resume candidate
 
 - Filter the wake key until all buttons have been up for a full debounce interval. Keep short power for display and power then volume up for lock.
